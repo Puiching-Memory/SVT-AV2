@@ -36,3 +36,15 @@ target_include_directories(
   PRIVATE ${PROJECT_SOURCE_DIR}/Source/Lib/C_DEFAULT/
   PRIVATE ${PROJECT_SOURCE_DIR}/Source/Lib/ASM_NEON/)
 
+
+# The .S entry points use Linux ELF and little-endian AAPCS64.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    include(TestBigEndian)
+    test_big_endian(SVT_AV2_BIG_ENDIAN)
+    option(SVT_AV2_DOTPROD_ASM "Use hand-written AArch64 motion search and interpolation" ON)
+    if(SVT_AV2_DOTPROD_ASM AND NOT SVT_AV2_BIG_ENDIAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        target_sources(ASM_NEON_DOTPROD PRIVATE search_dotprod.S interp_dotprod.S)
+        target_compile_definitions(ASM_NEON_DOTPROD PRIVATE SVT_AV2_DOTPROD_ASM=1)
+        target_compile_definitions(CODEC PRIVATE SVT_AV2_DOTPROD_ASM=1)
+    endif()
+endif()

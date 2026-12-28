@@ -775,6 +775,21 @@ class Allsad8x8_CalculationTest
             fill_buf_with_value(&eight_sad8x8[0][0][0], 2 * 64 * 8, UINT_MAX);
 
             prepare_data();
+            if (i < 2) {
+                // A unique match at +5 wraps X without carrying into Y.
+                // The second pass starts with an equal-cost incumbent.
+                mv = 0x8123fffd;
+                for (int row = 0; row < 64; ++row) {
+                    for (int x = 0; x < 71; ++x)
+                        ref1_aligned_[row * ref1_stride_ + x] = (uint8_t)x;
+                    for (int x = 0; x < 64; ++x)
+                        src_aligned_[row * src_stride_ + x] = (uint8_t)(x + 5);
+                }
+                if (i == 1) {
+                    memset(best_sad8x8, 0, sizeof(best_sad8x8));
+                    memset(best_sad16x16, 0, sizeof(best_sad16x16));
+                }
+            }
 
             svt_ext_all_sad_calculation_8x8_16x16_c(src_aligned_,
                                                     src_stride_,
@@ -884,9 +899,7 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(TEST_SAD_PATTERNS),
         ::testing::Values(svt_ext_all_sad_calculation_8x8_16x16_neon)));
 
-// Not registered in RTCD (NEON is used on dotprod CPUs too), but kept and
-// tested so the implementation stays correct if it is ever re-enabled. LTO
-// strips it from the encoder binary since nothing references it.
+// Exercises search_dotprod.S when enabled and the intrinsic fallback otherwise.
 #if HAVE_NEON_DOTPROD
 INSTANTIATE_TEST_SUITE_P(
     NEON_DOTPROD, Allsad8x8_CalculationTest,
@@ -1005,19 +1018,19 @@ class ExtAllSadSpeedTest : public SADTestBase {
 
 TEST_F(ExtAllSadSpeedTest, DISABLED_ExtAllSadSpeedTest) {
     const uint32_t stride = 504;  // production HME stride (non-power-of-2)
-    std::cerr << "  -- warm (cache-resident) --\n";
-    run_perf(
-        "C   ", svt_ext_all_sad_calculation_8x8_16x16_c, true, stride, false);
-    run_perf("NEON",
-             svt_ext_all_sad_calculation_8x8_16x16_neon,
-             true,
-             stride,
-             false);
-    std::cerr << "  -- cold (hot src / cold ref) --\n";
-    run_perf(
-        "C   ", svt_ext_all_sad_calculation_8x8_16x16_c, true, stride, true);
-    run_perf(
-        "NEON", svt_ext_all_sad_calculation_8x8_16x16_neon, true, stride, true);
+    for (bool cold : {false, true}) {
+        for (bool sub : {false, true}) {
+            run_perf("C", svt_ext_all_sad_calculation_8x8_16x16_c, sub,
+                     stride, cold);
+            run_perf("NEON", svt_ext_all_sad_calculation_8x8_16x16_neon,
+                     sub, stride, cold);
+#if HAVE_NEON_DOTPROD
+            run_perf("DOTPROD",
+                     svt_ext_all_sad_calculation_8x8_16x16_neon_dotprod,
+                     sub, stride, cold);
+#endif
+        }
+    }
 }
 #endif  // ARCH_AARCH64
 

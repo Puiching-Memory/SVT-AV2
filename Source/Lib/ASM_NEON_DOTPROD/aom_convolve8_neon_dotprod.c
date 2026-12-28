@@ -21,6 +21,13 @@
 // Filter values always sum to 128.
 #define FILTER_WEIGHT 128
 
+#if defined(SVT_AV2_DOTPROD_ASM)
+void svt_convolve8_horiz_dotprod_asm(const uint8_t* src, ptrdiff_t src_stride, uint8_t* dst, ptrdiff_t dst_stride,
+                                     const int16_t* filter, int w, int h, const uint8_t* permute);
+void svt_convolve6_vert_asm(const uint8_t* src, ptrdiff_t src_stride, uint8_t* dst, ptrdiff_t dst_stride,
+                            const int16_t* filter, int w, int h);
+#endif
+
 static inline int16x4_t convolve8_4_h(const uint8x16_t samples, const int8x8_t filters,
                                       const uint8x16x2_t permute_tbl) {
     // Transform sample range to [-128, 127] for 8-bit signed dot product.
@@ -247,6 +254,12 @@ void svt_aom_convolve8_horiz_neon_dotprod(const uint8_t* src, ptrdiff_t src_stri
     } else if (filter_taps == 4) {
         convolve8_horiz_4tap_neon_dotprod(src + 2, src_stride, dst, dst_stride, filter_x, w, h);
     } else {
+#if defined(SVT_AV2_DOTPROD_ASM)
+        if (w >= 8 && !(w & 7) && h > 0) {
+            svt_convolve8_horiz_dotprod_asm(src, src_stride, dst, dst_stride, filter_x, w, h, svt_kDotProdPermuteTbl);
+            return;
+        }
+#endif
         convolve8_horiz_8tap_neon_dotprod(src, src_stride, dst, dst_stride, filter_x, w, h);
     }
 }
@@ -455,6 +468,12 @@ void svt_aom_convolve8_vert_neon_dotprod(const uint8_t* src, ptrdiff_t src_strid
     } else if (filter_taps == 4) {
         convolve8_vert_4tap_neon(src + 2 * src_stride, src_stride, dst, dst_stride, filter_y, w, h);
     } else {
+#if defined(SVT_AV2_DOTPROD_ASM)
+        if (filter_taps == 6 && w >= 8 && !(w & 7) && h >= 4 && !(h & 3)) {
+            svt_convolve6_vert_asm(src + src_stride, src_stride, dst, dst_stride, filter_y, w, h);
+            return;
+        }
+#endif
         convolve8_vert_8tap_neon_dotprod(src, src_stride, dst, dst_stride, filter_y, w, h);
     }
 }

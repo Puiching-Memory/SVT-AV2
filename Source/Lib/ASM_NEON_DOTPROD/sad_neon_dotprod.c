@@ -57,6 +57,7 @@ void svt_ext_sad_calculation_8x8_16x16_neon_dotprod(uint8_t* src, uint32_t src_s
     vst1q_u32(p_best_mv8x8, best_mv_vec);
 }
 
+#if !defined(SVT_AV2_DOTPROD_ASM)
 static inline void svt_ext_eight_sad_calculation_8x8_16x16_sub_sad_1_neon_dotprod(
     uint8_t* src, uint32_t src_stride, uint8_t* ref, uint32_t ref_stride, uint32_t mv, uint32_t start_16x16_pos,
     uint32_t* p_best_sad_8x8, uint32_t* p_best_sad_16x16, uint32_t* p_best_mv8x8, uint32_t* p_best_mv16x16,
@@ -184,3 +185,4 @@ void svt_ext_all_sad_calculation_8x8_16x16_neon_dotprod(uint8_t* src, uint32_t s
         }
     }
 }
+#endif // !SVT_AV2_DOTPROD_ASM
