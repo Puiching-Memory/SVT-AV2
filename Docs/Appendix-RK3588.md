@@ -4,10 +4,10 @@
 
 ## Build and run
 
-The assembly kernels are enabled by default in little-endian Linux AArch64
+The motion search and interpolation assembly kernels are enabled by default in little-endian Linux AArch64
 builds with GNU or Clang and the NEON DotProd target. CPU dispatch still
 requires dot-product support. Configure with `-DSVT_AV2_DOTPROD_ASM=OFF` to
-restore the original dispatch and intrinsic implementations for comparison.
+restore the motion search and interpolation intrinsic paths for comparison.
 
 From the repository root, build on the board and run as a regular user.
 The example expects 150 frames of 8-bit planar 4:2:0 video.
@@ -89,3 +89,89 @@ unit test executable, enable `-DBUILD_TESTING=ON` and build the
 ./Bin/Release/SvtAv2UnitTests \
     --gtest_filter='NEON_DOTPROD/Allsad8x8_CalculationTest.*:NEON_DOTPROD/Convolve8Test.*'
 ```
+
+## Affine prediction, trellis decisions and transform caching
+
+The second assembly pass (`45bddd1`) keeps the same prediction, rate and
+distortion decisions. Three kernels target different parts of the profile.
+
+- [Affine prediction](../Source/Lib/ASM_NEON_DOTPROD/warp_dotprod.S)
+  processes 15 rows for an interior 8脳8 output block. A shared phase uses
+  indexed `SDOT` instructions. Varying phases use four filter pairs and
+  `ADDP`. The existing edge extension handles boundaries and partial rows.
+- [Trellis quantization](../Source/Lib/ASM_NEON/trellis_decide.S)
+  uses `LD2` to separate costs and packed node data, `UMULL` and `SRSRA` for
+  rounded costs, and strict comparisons for tie handling. It uses baseline
+  AArch64 SIMD instructions and is built with the assembly option.
+- [The transform cache](../Source/Lib/ASM_NEON/tx_cache_crc32.S) uses
+  two independent `CRC32CX` chains for the existing CRC32C calculation.
+  Runtime dispatch checks the CRC extension independently of DotProd.
+  Use `-DENABLE_ARM_CRC32=OFF` to disable this path.
+
+For a comparison build with all hand-written kernels disabled, configure
+with both `-DSVT_AV2_DOTPROD_ASM=OFF` and `-DENABLE_ARM_CRC32=OFF`.
+The additional focused checks on the RK3588 covered 28 warp cases,
+three trellis cases and one transform cache test.
+
+```sh
+./Bin/Release/SvtAv2UnitTests \
+    --gtest_filter='NEON_DOTPROD/AvmLbdWarpTest.*:NEON/AvmTrellisQuantTest.*:ArmTxCache.*'
+```
+
+## Optional offline GOP parallelism
+
+In a diagnostic 50-frame 720p run, an average of 1.18 pictures were active
+between picture scheduling and entropy coding completion. Removing the
+same-layer early TIP dependency raised this to 1.23 but increased elapsed
+encoding time from 31.39 to 32.44 seconds. Those measurements used a
+separate instrumented build without LTO. The release retains the dependency.
+
+The [offline helper](../Tools/rk3588_parallel.py) runs several encoder
+processes on independent closed GOPs. It requires Python 3.8+, seekable
+8-bit I420 input, a new output path and a filesystem that supports hard
+links. Run as a regular user. Each process needs its own encoder buffers.
+The helper defaults to two jobs and sets `SVT_AV2_RK3588=1` unless the
+environment already specifies a value.
+
+```sh
+python3 Tools/rk3588_parallel.py --encoder ./Bin/Release/svtav2 \
+    -i input.yuv --width 1280 --height 720 --fps 25 -n 150 \
+    --preset 5 --crf 140 --keyint 50 --jobs 3 -o parallel.ivf
+python3 Tools/test_rk3588_parallel.py
+```
+
+Each GOP restarts lookahead and rate control. This can change quality,
+file size and individual coding decisions. The tool validates each worker's
+displayed frame count, checks IVF packet boundaries and timestamps, and
+offsets timestamps by the input frame index. The IVF header counts packets.
+For example, a 50-frame segment can have 26 packets due to implicit frames.
+The helper publishes the output after all segments pass validation.
+Use the normal single-process encoder for a continuous stream.
+
+### RK3588 results with the second assembly pass
+
+Each row is a single 150-frame run per configuration on the same RK3588.
+The encoder used preset 5, CRF 140, 25 fps, 8-bit I420, random access,
+closed GOPs of 50 frames and the opt-in worker policy. Encoder fps excludes
+startup. Wall fps includes startup and, for the three-job runs, IVF assembly.
+Peak RSS sums the three processes sampled every 0.5 s and may count shared
+pages multiple times. Y-PSNR uses the mean squared error across all luma
+samples after AVM reference decoding. Size changes compare full IVF files.
+
+| Input | Previous encoder fps | New encoder fps | Single wall fps | Three-job wall fps | Three-job peak RSS (GiB) | Single Y (dB) | Three-job Y (dB) | Size change |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1080p aerial | 0.893 | 0.932 | 0.930 | 1.388 | 3.55 | 41.109 | 41.091 | -0.41% |
+| 720p aerial | 1.795 | 1.899 | 1.893 | 2.691 | 1.85 | 40.312 | 40.320 | -0.13% |
+| 720p surveillance | 3.457 | 3.530 | 3.508 | 5.405 | 1.90 | 46.988 | 46.977 | +0.23% |
+
+All three continuous encodes matched the original IVF files byte for byte.
+All parallel streams decoded to 150 displayed frames. Additional runs with
+9 frames in groups of 6 and 11 frames in groups of 5 decoded to the exact
+input frame counts. These are clip-specific throughput and quality results.
+The three-job numbers describe aggregate offline throughput.
+
+In user-space samples of the same 50-frame 720p aerial input, the affine
+path occupied 4.77% before and 3.25% after this change, trellis decisions and
+the surrounding diagonal loop 4.76% and 4.49%, and transform cache lookups
+3.19% and 0.02%. Samples include the corresponding assembly callees. These
+shares depend on other work in the encoder and have sampling noise.
