@@ -175,3 +175,43 @@ path occupied 4.77% before and 3.25% after this change, trellis decisions and
 the surrounding diagonal loop 4.76% and 4.49%, and transform cache lookups
 3.19% and 0.02%. Samples include the corresponding assembly callees. These
 shares depend on other work in the encoder and have sampling noise.
+
+## Optional M5 fast search
+
+The fork adds `--rk3588-fast 1` to both the encoder and the offline helper.
+Use single-pass M5 random access, 8-bit single-view lossy encoding. Omit
+the option or pass 0 for the original search. The CPU placement setting
+`SVT_AV2_RK3588=1` remains independent. Higher random-access presets still
+map to M5. The API field `rk3588_fast` uses one byte of reserved space and
+defaults to zero.
+
+```sh
+SVT_AV2_RK3588=1 ./Bin/Release/svtav2     -i input.yuv -w 1280 -h 720 --fps-num 25 --fps-denom 1 -n 150     --preset 5 --rk3588-fast 1 --crf 140 --keyint 50 -b fast.ivf
+```
+
+This profile uses 64×64 superblocks, a five-reference limit and smaller
+motion search windows. It prunes inter candidates before full rate-distortion
+evaluation. Temporal layer 0 retains eight-tap eighth-pel refinement, other
+reference frames use four taps at eighth-pel precision, and non-reference
+frames stop at quarter-pel precision. Temporal filtering and temporal
+interpolated prediction also use faster search settings.
+
+The following single-process runs used the same source frames, 25 fps,
+preset 5, CRF 140, key interval 50, and RK3588 placement as the previous
+measurements. Each measurement covers 150 frames and uses encoder time.
+The size column compares complete IVF files. The last two columns show
+the change in luma PSNR after AVM decoding, first over all samples and
+then for the worst individual frame.
+
+| Input | M5 fps | Fast fps | Gain | Size | Y change (dB) | Worst frame (dB) |
+|---|---:|---:|---:|---:|---:|---:|
+| 1080p aerial | 0.932 | 1.522 | +63.3% | +3.04% | +0.004 | -0.592 |
+| 720p aerial | 1.899 | 2.736 | +44.1% | +2.36% | -0.026 | -0.582 |
+| 720p surveillance | 3.530 | 4.438 | +25.7% | +3.26% | +0.239 | -0.135 |
+
+On the 720p aerial clip, adding `--rk3588-fast 1` to the three-job example
+above produced 3.627 aggregate fps in 41.359 seconds including launch and
+assembly. Relative to continuous M5 the file changed by +2.06% and luma PSNR
+by -0.025 dB. Each GOP has its own lookahead and rate control.
+All four outputs decoded to 150 displayed frames. These single runs compare
+fixed CRF. They do not establish equal-bitrate quality or real-time latency.
