@@ -923,6 +923,7 @@ typedef struct PictureParentControlSet {
     uint32_t* me_16x16_distortion;
     uint32_t* me_8x8_distortion;
     uint16_t  me_processed_b64_count;
+    struct SvtGpuFrame* gpu_me_frame;
     Handle    me_processed_b64_mutex;
     double    ts_duration;
     double    r0;

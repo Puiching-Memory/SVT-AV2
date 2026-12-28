@@ -21,6 +21,9 @@
 #include "definitions.h"
 #include "enc_handle.h"
 #include "pcs.h"
+#if defined(SVT_AV2_OPENCL_ME)
+#include "gpu_me.h"
+#endif
 #include "sequence_control_set.h"
 #include "pic_analysis_process.h"
 #include "pic_analysis_results.h"
@@ -137,6 +140,9 @@ static void picture_decision_context_dctor(Ptr p) {
         }
         SVT_FREE_PTR_ARRAY(obj->prev_picture_histogram, MAX_NUMBER_OF_REGIONS_IN_WIDTH);
     }
+#if defined(SVT_AV2_OPENCL_ME)
+    svt_gpu_me_free(obj->gpu_me);
+#endif
     SVT_FREE_2D(obj->ahd_running_avg);
     SVT_FREE_2D(obj->ahd_running_avg_cr);
     SVT_FREE_2D(obj->ahd_running_avg_cb);
@@ -3856,6 +3862,9 @@ SvtErrorType svt_aom_send_picture_out(SequenceControlSet* scs, PictureParentCont
         svt_block_on_semaphore(scs->ref_buffer_available_semaphore);
     }
 
+#if defined(SVT_AV2_OPENCL_ME)
+    svt_gpu_submit(&ctx->gpu_me, pcs);
+#endif
     for (uint32_t segment_index = 0; segment_index < pcs->me_segments_total_count; ++segment_index) {
         // Get Empty Results Object
         const SvtErrorType status = svt_get_empty_object(ctx->picture_decision_results_output_fifo_ptr,

@@ -15,6 +15,9 @@
 
 #include "aom_dsp_rtcd.h"
 #include "pcs.h"
+#if defined(SVT_AV2_OPENCL_ME)
+#include "gpu_me.h"
+#endif
 #include "sequence_control_set.h"
 #include "motion_estimation.h"
 #include "utility.h"
@@ -1533,6 +1536,11 @@ static void integer_search_b64(PictureParentControlSet* pcs, MeContext* me_ctx, 
         y_top_left_search_region = (int16_t)(b64_origin_y) + y_search_area_origin;
         open_loop_me_fullpel_search_sblock(
             me_ctx, ref, x_search_area_origin, y_search_area_origin, search_area_width, search_area_height);
+#if defined(SVT_AV2_OPENCL_ME)
+        if (me_ctx->me_type == ME_OPEN_LOOP && pcs->gpu_me_frame && !me_ctx->me_mv_sad_per_bit) {
+            svt_gpu_merge(pcs->gpu_me_frame, me_ctx, ref, b64_origin_x, b64_origin_y);
+        }
+#endif
         // back to pure SAD for the ME consumers
         if (me_ctx->me_mv_sad_per_bit) {
             me_mv_cost_remove(me_ctx, ref);
