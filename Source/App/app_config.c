@@ -149,6 +149,7 @@
 #define MFMV_ENABLE_NEW_TOKEN "--enable-mfmv"
 #define DG_ENABLE_NEW_TOKEN "--enable-dg"
 #define FAST_DECODE_TOKEN "--fast-decode"
+#define RK3588_FAST_TOKEN "--rk3588-fast"
 #define ADAPTIVE_QP_ENABLE_NEW_TOKEN "--aq-mode"
 #define INPUT_FILE_LONG_TOKEN "--input"
 #define ALLOW_MMAP_FILE_TOKEN "--allow-mmap-file"
@@ -1148,6 +1149,7 @@ ConfigDescription config_entry_specific[] = {
     {MFMV_ENABLE_NEW_TOKEN, "Motion Field Motion Vector control, default is -1 [-1: auto, 0-1]"},
     {DG_ENABLE_NEW_TOKEN, "Dynamic GoP control, default is 1 [0-1]"},
     {FAST_DECODE_TOKEN, "Fast Decoder levels, default is 0 [0-2]"},
+    {RK3588_FAST_TOKEN, "Faster M5 search for single-pass 8-bit random access, changes coding decisions [0-1, default 0]"},
     // --- start: ALTREF_FILTERING_SUPPORT
     {ENABLE_TF_TOKEN, "Enable ALT-REF (temporally filtered) frames, default is 1 [0-2]"},
     {ENABLE_TF_KEY_TOKEN, "Enable MCTF for key frames, default is 1 [0-1]"},
@@ -1390,6 +1392,7 @@ ConfigEntry config_entry[] = {
     {MFMV_ENABLE_NEW_TOKEN, "Mfmv", set_cfg_generic_token},
     {DG_ENABLE_NEW_TOKEN, "EnableDg", set_cfg_generic_token},
     {FAST_DECODE_TOKEN, "FastDecode", set_cfg_generic_token},
+    {RK3588_FAST_TOKEN, "RK3588Fast", set_cfg_generic_token},
     {TUNE_TOKEN, "Tune", set_cfg_generic_token},
     //   ALT-REF filtering support
     {ENABLE_TF_TOKEN, "EnableTf", set_cfg_generic_token},

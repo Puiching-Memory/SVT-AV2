@@ -34,6 +34,9 @@ def encode(args, directory, start, count):
         "--pred-struct", "2", "--irefresh-type", "2",
         "--keyint", str(args.keyint), "--progress", "0",
     ]
+    # Keep the default command compatible with encoders without this option.
+    if args.rk3588_fast:
+        cmd.extend(["--rk3588-fast", "1"])
     env = os.environ.copy()
     env.setdefault("SVT_AV2_RK3588", "1")
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
@@ -123,7 +126,11 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--preset", type=int, default=5)
     parser.add_argument("--crf", type=int, default=140)
+    parser.add_argument("--rk3588-fast", type=int, choices=(0, 1), default=0,
+                        help="enable reduced M5 search in each worker")
     args = parser.parse_args()
+    if args.rk3588_fast and args.preset != 5:
+        parser.error("--rk3588-fast requires preset 5")
     if any(d <= 0 or d % 2 or d > 65535 for d in (args.width, args.height)):
         parser.error("I420 requires positive even dimensions fitting the IVF header")
     if args.jobs < 1 or args.keyint < 1 or not 1 <= args.fps <= 0xffffffff:

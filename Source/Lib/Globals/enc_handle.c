@@ -3317,7 +3317,7 @@ static void derive_tf_params(SequenceControlSet* scs) {
     } else if (enc_mode <= ENC_M3) {
         tf_level = 1;
     } else if (enc_mode <= ENC_M5) {
-        tf_level = 2;
+        tf_level = scs->static_config.rk3588_fast ? 5 : 2;
     } else if (enc_mode <= ENC_M7) {
         tf_level = 5;
     } else {
@@ -3695,6 +3695,10 @@ void set_qp_based_th_scaling_ctrls_all_intra(SequenceControlSet* scs) {
 
 // Pick the superblock size from the resolution, then clamp it to the frame's shorter side
 static uint32_t select_sb_size(const SequenceControlSet* scs) {
+    // Smaller superblocks expose more independent work on the encoder rows.
+    if (scs->static_config.rk3588_fast) {
+        return 64;
+    }
     uint32_t chosen;
     if (scs->static_config.enc_mode <= ENC_M2) {
         chosen = scs->input_resolution < INPUT_SIZE_720p_RANGE ? 128 : 256;
@@ -3997,20 +4001,22 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
             }
         }
     }
-    //mrp_level = 1;
-    set_mrp_ctrl(scs, mrp_level);
+    // Limit the reference list to five and refine the first PME reference.
+    // Leave the M5 sequence preset intact for buffer sizing and other tools.
+    const bool fast_search = scs->static_config.rk3588_fast != 0;
+    set_mrp_ctrl(scs, fast_search ? 6 : mrp_level);
+    const EncMode ref_mode = fast_search ? ENC_M6 : scs->static_config.enc_mode;
     uint8_t implicit_ref_level = 0;
     // Implicit ref mapping is off for S-frames
     if (!scs->static_config.sframe_dist && !scs->static_config.sframe_posi.sframe_posis) {
         implicit_ref_level = scs->allintra ? svt_aom_get_implicit_ref_level_allintra(scs->static_config.enc_mode)
             : scs->static_config.rtc       ? svt_aom_get_implicit_ref_level_rtc(scs->static_config.enc_mode)
-                                           : svt_aom_get_implicit_ref_level_default(scs->static_config.enc_mode);
+                                           : svt_aom_get_implicit_ref_level_default(ref_mode);
     }
     set_implicit_ref_ctrls(&scs->implicit_ref_ctrls, implicit_ref_level);
-    set_tip_ctrls(&scs->tip_ctrls, svt_aom_get_tip_level(scs->static_config.enc_mode));
-    set_opfl_ctrls(
-        &scs->opfl_ctrls,
-        svt_aom_get_opfl_level(scs->static_config.enc_mode, scs->static_config.fast_decode, scs->input_resolution));
+    set_tip_ctrls(&scs->tip_ctrls, svt_aom_get_tip_level(fast_search ? ENC_M7 : scs->static_config.enc_mode));
+    set_opfl_ctrls(&scs->opfl_ctrls,
+                   svt_aom_get_opfl_level(ref_mode, scs->static_config.fast_decode, scs->input_resolution));
     set_refinemv_ctrls(
         &scs->refinemv_ctrls,
         svt_aom_get_refinemv_level(scs->static_config.enc_mode, scs->static_config.fast_decode, scs->input_resolution));
@@ -4164,6 +4170,7 @@ static void copy_api_from_app(SequenceControlSet* scs, SvtAv2EncConfiguration* c
 
     // Decoder Optimization Flag
     scs->static_config.fast_decode = config_struct->fast_decode;
+    scs->static_config.rk3588_fast = config_struct->rk3588_fast;
 
     //Film Grain
     scs->static_config.film_grain_denoise_strength = config_struct->film_grain_denoise_strength;

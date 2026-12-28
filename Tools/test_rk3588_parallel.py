@@ -48,6 +48,20 @@ class ParallelIvfTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     tool.append_gop(io.BytesIO(), path, 0, 5, self.fields)
 
+    def test_fast_search_is_opt_in(self):
+        args = self.args
+        args.encoder = "svtav2"
+        args.input = self.root / "source.yuv"
+        args.fps, args.crf, args.preset = 25, 140, 5
+        result = SimpleNamespace(returncode=0, stdout=b"Total Frames\n 5  25.00 fps\n")
+        with patch.object(tool.subprocess, "run", return_value=result) as run:
+            args.rk3588_fast = 0
+            tool.encode(args, self.root, 0, 5)
+            self.assertNotIn("--rk3588-fast", run.call_args.args[0])
+            args.rk3588_fast = 1
+            tool.encode(args, self.root, 5, 5)
+            self.assertEqual(run.call_args.args[0][-2:], ["--rk3588-fast", "1"])
+
     def test_no_partial_output_on_failure(self):
         with patch.object(tool, "encode", side_effect=ValueError("worker failed")):
             with self.assertRaises(ValueError):

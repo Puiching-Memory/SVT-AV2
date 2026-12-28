@@ -225,8 +225,12 @@ static void set_hme_search_params(PictureParentControlSet* pcs, MeContext* me_ct
  ************************************************/
 static void set_me_search_params(SequenceControlSet* scs, PictureParentControlSet* pcs, MeContext* me_ctx,
                                  ResolutionRange input_resolution) {
-    const EncMode enc_mode = pcs->enc_mode;
-    const bool    rtc_tune = scs->static_config.rtc;
+    // Reuse only the search windows of the faster modes. Keep the M5
+    // candidate buffers and frame structure, with a wider window on anchors.
+    const EncMode enc_mode = scs->static_config.rk3588_fast
+        ? (pcs->temporal_layer_index == 0 ? ENC_M6 : ENC_M7)
+        : pcs->enc_mode;
+    const bool rtc_tune = scs->static_config.rtc;
     // Set the min and max ME search area
     if (rtc_tune) {
         if ((!scs->use_flat_ipp && enc_mode <= ENC_M9) || (scs->use_flat_ipp && enc_mode <= ENC_M10)) {
@@ -6775,7 +6779,10 @@ void svt_aom_sig_deriv_enc_dec_default(PictureControlSet* pcs, ModeDecisionConte
 
     PdPass pd_pass = ctx->pd_pass;
 
-    int part_level = get_partition_level_default(enc_mode, ppcs->input_resolution, is_not_last_layer);
+    const bool fast_inter = pcs->scs->static_config.rk3588_fast && pcs->slice_type != I_SLICE;
+    const bool anchor     = ppcs->temporal_layer_index == 0;
+    int part_level = fast_inter && !anchor ? 8
+                                          : get_partition_level_default(enc_mode, ppcs->input_resolution, is_not_last_layer);
     set_partition_ctrls(pcs,
                         &ctx->part_ctrls,
                         pd_pass == PD_PASS_0 ? (part_level ? MAX(part_level, 8) : 0) : part_level,
@@ -6867,6 +6874,12 @@ void svt_aom_sig_deriv_enc_dec_default(PictureControlSet* pcs, ModeDecisionConte
         } else {
             me_subpel_level = 6;
         }
+    }
+    if (fast_inter && pd_pass != PD_PASS_0) {
+        // Anchor frames retain eight-tap, eighth-pel refinement. Other
+        // references keep eighth-pel precision with four taps. Non-reference
+        // frames stop at quarter-pel after one iteration per step.
+        me_subpel_level = anchor ? 2 : (ppcs->is_ref ? 3 : 5);
     }
     md_subpel_me_controls(ctx, me_subpel_level);
 
@@ -7651,6 +7664,15 @@ void svt_aom_sig_deriv_mode_decision_config_default(SequenceControlSet* scs, Pic
         pcs->md_pme_level = 4;
     } else {
         pcs->md_pme_level = 0;
+    }
+    if (scs->static_config.rk3588_fast && !is_islice) {
+        // Trim candidates before full RD evaluation. Avoid a second motion
+        // search on disposable frames and limit warped motion to anchors.
+        pcs->nic_level = is_base ? 9 : (is_ref ? 10 : 11);
+        if (!is_base) {
+            pcs->wm_level     = 0;
+            pcs->md_pme_level = is_ref ? 4 : 0;
+        }
     }
     // Set the level for mds0
     pcs->mds0_level = 0;
