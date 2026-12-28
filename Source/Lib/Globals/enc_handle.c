@@ -14,6 +14,12 @@
 /**************************************
  * Includes
  **************************************/
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+#define SVT_RK3588_AFFINITY 1
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
 #include <stdlib.h>
 #include <limits.h>
 #include <stdio.h>
@@ -162,6 +168,90 @@ static const char* get_asm_level_name_str(SvtCpuFlags cpu_flags) {
     }
     return "c";
 }
+
+#if defined(SVT_RK3588_AFFINITY)
+// Keep analysis, temporal filtering and the wide motion search on the
+// inherited mask. Later pipeline stages wait for the slowest dependency,
+// so prefer the four high-capacity CPUs for all workers in those stages.
+// Apply once before the caller can queue the first frame.
+static void set_rk3588_affinity(EncHandle* enc, const SequenceControlSet* scs) {
+    const char* opt = getenv("SVT_AV2_RK3588");
+    if (!opt || strcmp(opt, "1") != 0) {
+        return;
+    }
+
+    cpu_set_t allowed, big;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 || CPU_COUNT(&allowed) != 8) {
+        SVT_WARN("RK3588 affinity requires all eight CPUs. Keeping the caller's affinity.\n");
+        return;
+    }
+
+    // Read Linux scheduler capacity instead of assuming CPU numbering.
+    // RK3588 has two A76 frequency domains with slightly different maxima.
+    unsigned capacity[8] = {0};
+    unsigned peak        = 0;
+    for (int cpu = 0; cpu < 8; ++cpu) {
+        char path[80];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+        FILE* f = CPU_ISSET(cpu, &allowed) ? fopen(path, "r") : NULL;
+        if (f) {
+            if (fscanf(f, "%u", &capacity[cpu]) != 1) {
+                capacity[cpu] = 0;
+            }
+            fclose(f);
+        }
+        if (capacity[cpu] == 0) {
+            SVT_WARN("RK3588 CPU capacity unavailable. Keeping the caller's affinity.\n");
+            return;
+        }
+        peak = MAX(peak, capacity[cpu]);
+    }
+    CPU_ZERO(&big);
+    for (int cpu = 0; cpu < 8; ++cpu) {
+        if (capacity[cpu] >= peak - peak / 4) {
+            CPU_SET(cpu, &big);
+        }
+    }
+    if (CPU_COUNT(&big) != 4) {
+        SVT_WARN("Expected four high-capacity CPUs. Keeping the caller's affinity.\n");
+        return;
+    }
+
+    const struct {
+        Handle*  threads;
+        uint32_t count;
+    } stages[] = {
+        {&enc->initial_rate_control_thread_handle, 1},
+        {enc->source_based_operations_thread_handle_array, scs->source_based_operations_process_init_count},
+        {enc->tpl_disp_thread_handle_array, scs->tpl_disp_process_init_count},
+        {&enc->picture_manager_thread_handle, 1},
+        {&enc->rate_control_thread_handle, 1},
+        {enc->mode_decision_configuration_thread_handle_array, scs->mode_decision_configuration_process_init_count},
+        {enc->enc_dec_thread_handle_array, scs->enc_dec_process_init_count},
+        {enc->dlf_thread_handle_array, scs->dlf_process_init_count},
+        {enc->cdef_thread_handle_array, scs->cdef_process_init_count},
+        {enc->rest_thread_handle_array, scs->rest_process_init_count},
+        {enc->entropy_coding_thread_handle_array, scs->entropy_coding_process_init_count},
+        {&enc->packetization_thread_handle, 1},
+    };
+
+    unsigned failed = 0;
+    for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
+        for (uint32_t j = 0; j < stages[i].count; ++j) {
+            const pthread_t* tid = (const pthread_t*)stages[i].threads[j];
+            if (!tid || pthread_setaffinity_np(*tid, sizeof(big), &big) != 0) {
+                ++failed;
+            }
+        }
+    }
+    if (failed) {
+        SVT_WARN("RK3588 affinity failed for %u worker(s).\n", failed);
+    } else {
+        SVT_INFO("RK3588 scheduling enabled for post-ME workers on four high-capacity CPUs.\n");
+    }
+}
+#endif
+
 
 //Get Number of logical processors
 static uint32_t get_num_processors() {
@@ -2235,6 +2325,11 @@ SVT_API SvtErrorType svt_av2_enc_init(SvtComponentType* svt_enc_component) {
         SVT_CREATE_THREAD(enc_handle_ptr->packetization_thread_handle,
                           svt_aom_packetization_kernel,
                           enc_handle_ptr->packetization_context_ptr);
+#if defined(SVT_RK3588_AFFINITY)
+        if (return_error == SVT_ErrorNone) {
+            set_rk3588_affinity(enc_handle_ptr, scs);
+        }
+#endif
     }
 
     svt_print_memory_usage();
