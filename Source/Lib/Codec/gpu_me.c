@@ -15,6 +15,7 @@
 #include "reference_object.h"
 #include "sequence_control_set.h"
 #include "svt_log.h"
+#include "enc_mode_config.h"
 
 // One in-order queue per picture-decision worker. Inputs are copied at enqueue
 // time so neither the OpenCL implementation nor a recycled picture borrows a
@@ -26,17 +27,24 @@ typedef struct SvtGpuMe {
     unsigned         level;
     unsigned         submitted;
     bool             trace;
+    MeContext*       settings;
 } SvtGpuMe;
 
 typedef struct SvtGpuFrame {
-    cl_event  ready;
-    uint32_t* best;
-    unsigned  width, height, cols, blocks, refs;
-    unsigned  search_w, search_h;
-    unsigned  tested, changed, mismatch;
-    uint64_t  picture;
-    int       status;
-    bool      trace;
+    cl_event   ready;
+    uint32_t*  best;
+    unsigned   width, height, cols, blocks, refs;
+    unsigned   search_w, search_h;
+    unsigned   tested, changed, mismatch;
+    uint64_t   picture;
+    int        status;
+    bool       trace;
+    SvtGpuHme* hme;
+    unsigned   taken[2], total[2], late[2];
+    cl_event   done[INTER_REFS_PER_FRAME];
+    int        complete[INTER_REFS_PER_FRAME];
+    int16_t    window[INTER_REFS_PER_FRAME][2];
+    bool       refine;
 } SvtGpuFrame;
 
 // Each workgroup covers a 16x16 block. Each lane scans several locations
@@ -68,6 +76,83 @@ static const char me_source[] =
     "  if(!lane) { for(int k=1;k<16;k++) best=min(best,val[k]); out[base+i]=best; }\n"
     "}\n";
 
+// 64 lanes per quadrant. Use the same alternate rows and raster-order tie break as the CPU.
+static const char hme_source[] =
+    "#pragma OPENCL EXTENSION cl_arm_integer_dot_product_int8 : enable\n"
+    "#pragma OPENCL EXTENSION cl_arm_integer_dot_product_accumulate_int8 : enable\n"
+    "\n"
+    "inline uint4 sad16(uchar16 a, uchar16 b, uint4 sum) {\n"
+    "    uchar16 d = abs_diff(a,b);\n"
+    "    const uchar4 one = (uchar4)(1);\n"
+    "    return (uint4)(arm_dot_acc(d.s0123,one,sum.x),arm_dot_acc(d.s4567,one,sum.y),\n"
+    "                   arm_dot_acc(d.s89ab,one,sum.z),arm_dot_acc(d.scdef,one,sum.w));\n"
+    "}\n"
+    "inline uint reduce_min(uint v, __local uint *scratch, int lane) {\n"
+    "    scratch[lane]=v;\n"
+    "    barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "    if (lane<8) {\n"
+    "        for (int j=1;j<8;j++) v=min(v,scratch[lane+8*j]);\n"
+    "        scratch[lane]=v;\n"
+    "    }\n"
+    "    barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "    if (lane==0) {\n"
+    "        for (int j=1;j<8;j++) v=min(v,scratch[j]);\n"
+    "        scratch[0]=v;\n"
+    "    }\n"
+    "    barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "    return scratch[0];\n"
+    "}\n"
+    "inline uint mv(int x,int y) { return ((uint)y<<16) | ((uint)x & 65535u); }\n"
+    "__kernel void hme(__global const uchar *src, __global const uchar *ref,\n"
+    "                  __global const uchar *src1, __global const uchar *ref1,\n"
+    "                  __global uint4 *output, int ss, int rs, int pad, int w, int h,\n"
+    "                  int ss1, int rs1, int pad1, int cols, int sw, int sh, int base) {\n"
+    "    int group=get_group_id(0), lane=get_local_id(0), q=group%4, sb=group/4;\n"
+    "    int x=(sb%cols)*16, y=(sb/cols)*16;\n"
+    "    int rx=max(1-pad,x-((q&1)?0:sw)), ry=max(1-pad,y-((q&2)?0:sh));\n"
+    "    int nx=min(sw,w-rx)&~7, ny=min(sh,h-ry);\n"
+    "    uint best=0xffffffffu;\n"
+    "    for (int idx=lane;idx<nx*ny;idx+=64) {\n"
+    "        int r=(ry+idx/nx+pad)*rs+pad+rx+idx%nx;\n"
+    "        uint4 sum=(uint4)(0);\n"
+    "        #pragma unroll\n"
+    "        for (int j=0;j<16;j+=2)\n"
+    "            sum=sad16(vload16(0,src+(y+j)*ss+x),vload16(0,ref+r+j*rs),sum);\n"
+    "        uint sad=sum.x+sum.y+sum.z+sum.w;\n"
+    "        best=min(best,(sad<<16)|(uint)idx);\n"
+    "    }\n"
+    "    __local uint scratch[64];\n"
+    "    best=reduce_min(best,scratch,lane);\n"
+    "    int idx=best&65535;\n"
+    "    int dx=rx+idx%nx-x, dy=ry+idx/nx-y;\n"
+    "    uint4 result=(uint4)(mv(dx*4,dy*4),(best>>16)*2,0,0xffffffffu);\n"
+    "#if REFINE\n"
+    "    int ax=clamp((x+dx)*2-4,1-pad1,2*w-1);\n"
+    "    int ay=clamp((y+dy)*2-1,1-pad1,2*h-1);\n"
+    "    int height=min(3,2*h-ay);\n"
+    "    if (ax+8<=2*w) {\n"
+    "        uint value=0xffffffffu;\n"
+    "        if (lane<8*height) {\n"
+    "            int r=(ay+lane/8+pad1)*rs1+pad1+ax+lane%8;\n"
+    "            uint4 sum=(uint4)(0);\n"
+    "            #pragma unroll 4\n"
+    "            for (int j=0;j<32;j+=2) {\n"
+    "                int s=(2*y+j)*ss1+2*x;\n"
+    "                sum=sad16(vload16(0,src1+s),vload16(0,ref1+r+j*rs1),sum);\n"
+    "                sum=sad16(vload16(1,src1+s),vload16(1,ref1+r+j*rs1),sum);\n"
+    "            }\n"
+    "            value=((sum.x+sum.y+sum.z+sum.w)<<8)|(uint)lane;\n"
+    "        }\n"
+    "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "        value=reduce_min(value,scratch,lane);\n"
+    "        int offset=value&255;\n"
+    "        result.z=mv(2*(ax+offset%8-2*x),2*(ay+offset/8-2*y));\n"
+    "        result.w=(value>>8)*2;\n"
+    "    }\n"
+    "#endif\n"
+    "    if (lane==0) output[base+group]=result;\n"
+    "}\n";
+
 static bool init_gpu(SvtGpuMe* g) {
     cl_platform_id platform;
     cl_device_id   device;
@@ -85,13 +170,13 @@ static bool init_gpu(SvtGpuMe* g) {
         return false;
     }
 
-    const char* source  = me_source;
+    const char* source  = g->level >= 3 ? hme_source : me_source;
     cl_program  program = clCreateProgramWithSource(g->context, 1, &source, NULL, NULL);
     if (!program) {
         return false;
     }
-    if (clBuildProgram(program, 1, &device, NULL, NULL, NULL) == CL_SUCCESS) {
-        g->kernel = clCreateKernel(program, "search", NULL);
+    if (clBuildProgram(program, 1, &device, g->level == 4 ? "-DREFINE=1" : "-DREFINE=0", NULL, NULL) == CL_SUCCESS) {
+        g->kernel = clCreateKernel(program, g->level >= 3 ? "hme" : "search", NULL);
     } else {
         char log[1024] = {0};
         clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, sizeof(log) - 1, log, NULL);
@@ -124,6 +209,7 @@ void svt_gpu_me_free(SvtGpuMe* g) {
     if (g->context) {
         clReleaseContext(g->context);
     }
+    free(g->settings);
     free(g);
 }
 
@@ -137,7 +223,23 @@ void svt_gpu_frame_free(SvtGpuFrame** slot) {
         clWaitForEvents(1, &f->ready);
         clReleaseEvent(f->ready);
     }
-    if (f->trace) {
+    for (unsigned r = 0; r < INTER_REFS_PER_FRAME; ++r) {
+        if (f->done[r]) {
+            clWaitForEvents(1, &f->done[r]);
+            clReleaseEvent(f->done[r]);
+        }
+    }
+    if (f->trace && f->hme) {
+        SVT_INFO("GPU HME picture %llu refs %u L0 %u L1 %u total %u %u late %u %u\n",
+                 (unsigned long long)f->picture,
+                 f->refs,
+                 f->taken[0],
+                 f->taken[1],
+                 f->total[0],
+                 f->total[1],
+                 f->late[0],
+                 f->late[1]);
+    } else if (f->trace) {
         SVT_INFO("GPU ME picture %llu refs %u window %ux%u checked %u changed %u mismatch %u\n",
                  (unsigned long long)f->picture,
                  f->refs,
@@ -147,6 +249,7 @@ void svt_gpu_frame_free(SvtGpuFrame** slot) {
                  f->changed,
                  f->mismatch);
     }
+    free(f->hme);
     free(f->best);
     free(f);
     *slot = NULL;
@@ -207,6 +310,185 @@ static bool enqueue_search(SvtGpuMe* g, SvtGpuFrame* f, PictureParentControlSet*
     return ok;
 }
 
+// For HME use the padded downsampled images that the CPU reads, including the
+// exact replicated borders. A complete 64x64 SB maps to 16x16 and 32x32.
+static cl_mem copy_plane(SvtGpuMe* g, const PictureBufferDesc* p, unsigned w, unsigned h, unsigned border) {
+    if (!p || !p->y_buffer || p->width != w || p->height != h || p->border < border || p->y_stride < w + 2 * border) {
+        return NULL;
+    }
+    size_t size = (size_t)(h + 2 * border - 1) * p->y_stride + w + 2 * border;
+    return clCreateBuffer(
+        g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size, p->y_buffer - border * (p->y_stride + 1), NULL);
+}
+
+static bool enqueue_hme(SvtGpuMe* g, SvtGpuFrame* f, PictureParentControlSet* pcs) {
+    const bool         refine = g->level == 4;
+    const unsigned     w = f->width / 4, h = f->height / 4;
+    const size_t       bytes = (size_t)f->blocks * 4 * f->refs * sizeof(*f->hme);
+    const size_t       local = 64, global = f->blocks * 4 * local;
+    PaReferenceObject* cur  = pcs->pa_ref_pic_wrapper->object_ptr;
+    PictureBufferDesc* src  = cur->sixteenth_downsampled_picture_ptr;
+    PictureBufferDesc* src1 = cur->quarter_downsampled_picture_ptr;
+    cl_mem             a    = copy_plane(g, src, w, h, 0);
+    cl_mem             a1   = refine ? copy_plane(g, src1, w * 2, h * 2, 0) : NULL;
+    cl_mem             out  = clCreateBuffer(g->context, CL_MEM_WRITE_ONLY, bytes, NULL, NULL);
+    bool               ok   = a && out && (!refine || a1);
+    for (unsigned r = 0; ok && r < f->refs; ++r) {
+        if (!pcs->ref_pa_pic_ptr_array[r]) {
+            ok = false;
+            break;
+        }
+        PaReferenceObject* obj  = pcs->ref_pa_pic_ptr_array[r]->object_ptr;
+        PictureBufferDesc* ref  = obj->sixteenth_downsampled_picture_ptr;
+        PictureBufferDesc* ref1 = obj->quarter_downsampled_picture_ptr;
+        const uint16_t     dist = (uint16_t)ABS((int64_t)pcs->picture_number - (int64_t)obj->picture_number);
+        int16_t            sw, sh;
+        svt_gpu_hme_window(g->settings, r, dist, &sw, &sh);
+        if (sw <= 0 || sh <= 0 || (sw & 7) || (unsigned)sw * sh > 65535 || !ref || (refine && !ref1)) {
+            ok = false;
+            break;
+        }
+        f->window[r][0]       = sw;
+        f->window[r][1]       = sh;
+        cl_mem b              = copy_plane(g, ref, w, h, ref->border);
+        cl_mem b1             = refine ? copy_plane(g, ref1, w * 2, h * 2, ref1->border) : NULL;
+        ok                    = b && ref->border >= 16 && (!refine || (b1 && ref1->border >= 32));
+        const cl_mem inputs[] = {a, b, refine ? a1 : a, refine ? b1 : b, out};
+        const cl_int params[] = {src->y_stride,
+                                 ref->y_stride,
+                                 ref->border,
+                                 w,
+                                 h,
+                                 refine ? src1->y_stride : 0,
+                                 refine ? ref1->y_stride : 0,
+                                 refine ? ref1->border : 0,
+                                 f->cols,
+                                 sw,
+                                 sh,
+                                 r * f->blocks * 4};
+        for (unsigned i = 0; ok && i < 5; ++i) {
+            ok = clSetKernelArg(g->kernel, i, sizeof(inputs[i]), inputs + i) == CL_SUCCESS;
+        }
+        for (unsigned i = 0; ok && i < sizeof(params) / sizeof(*params); ++i) {
+            ok = clSetKernelArg(g->kernel, 5 + i, sizeof(params[i]), params + i) == CL_SUCCESS;
+        }
+        if (ok) {
+            ok = clEnqueueNDRangeKernel(g->queue, g->kernel, 1, NULL, &global, &local, 0, NULL, NULL) == CL_SUCCESS;
+        }
+        if (ok) {
+            const size_t chunk = bytes / f->refs;
+            ok                 = clEnqueueReadBuffer(
+                     g->queue, out, CL_FALSE, r * chunk, chunk, f->hme + r * f->blocks * 4, 0, NULL, &f->done[r]) ==
+                CL_SUCCESS;
+        }
+        if (b) {
+            clReleaseMemObject(b);
+        }
+        if (b1) {
+            clReleaseMemObject(b1);
+        }
+    }
+    if (ok) {
+        ok = clFlush(g->queue) == CL_SUCCESS;
+    }
+    if (a) {
+        clReleaseMemObject(a);
+    }
+    if (a1) {
+        clReleaseMemObject(a1);
+    }
+    if (out) {
+        clReleaseMemObject(out);
+    }
+    return ok;
+}
+
+static bool gpu_wait(SvtGpuFrame* f) {
+    int status = __atomic_load_n(&f->status, __ATOMIC_ACQUIRE);
+    if (!status) {
+        status = clWaitForEvents(1, &f->ready) == CL_SUCCESS ? 1 : -1;
+        __atomic_store_n(&f->status, status, __ATOMIC_RELEASE);
+    }
+    return status > 0;
+}
+
+static bool hme_ready(SvtGpuFrame* f, unsigned r) {
+    // Do not hold an ME worker for an unfinished search. The wait below
+    // synchronizes the host read only after the event reports completion.
+    int state = __atomic_load_n(&f->complete[r], __ATOMIC_ACQUIRE);
+    if (!state) {
+        cl_int status;
+        if (clGetEventInfo(f->done[r], CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, NULL) !=
+                CL_SUCCESS ||
+            status != CL_COMPLETE) {
+            return false;
+        }
+        if (clWaitForEvents(1, &f->done[r]) != CL_SUCCESS) {
+            return false;
+        }
+        __atomic_store_n(&f->complete[r], 1, __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
+const SvtGpuHme* svt_gpu_hme_get(SvtGpuFrame* f, MeContext* me, unsigned r, unsigned x, unsigned y, unsigned level,
+                                 int sw, int sh) {
+    if (f->trace && f->hme) {
+        __atomic_fetch_add(&f->total[level], 4, __ATOMIC_RELAXED);
+    }
+    if (!f->hme || me->me_type != ME_OPEN_LOOP || r >= f->refs || me->hme_search_method != SUB_SAD_SEARCH ||
+        me->b64_width != 64 || me->b64_height != 64 || me->num_hme_sa_w != 2 || me->num_hme_sa_h != 2 ||
+        x / 64 >= f->cols || y / 64 >= f->height / 64) {
+        return NULL;
+    }
+    if (!level && (sw != f->window[r][0] || sh != f->window[r][1])) {
+        return NULL;
+    }
+    if (level && (!f->refine || sw != 8 || sh != 3)) {
+        return NULL;
+    }
+    if (!hme_ready(f, r)) {
+        if (f->trace) {
+            __atomic_fetch_add(&f->late[level], 4, __ATOMIC_RELAXED);
+        }
+        return NULL;
+    }
+    return f->hme + 4 * (r * f->blocks + (y / 64) * f->cols + x / 64);
+}
+
+bool svt_gpu_hme_pick(SvtGpuFrame* f, const SvtGpuHme* result, MeContext* me, unsigned ref, unsigned ix, unsigned iy,
+                      unsigned level) {
+    const SvtGpuHme* b = result + iy * 2 + ix;
+    // Pre-HME can replace the weakest coarse quadrant after L0. CPU must
+    // refine it if the new centre differs from the GPU refinement seed.
+    if (level &&
+        (b->sad1 == UINT32_MAX || me->x_hme_level0_search_center[ref][ix][iy] != _MVXT(b->mv0) ||
+         me->y_hme_level0_search_center[ref][ix][iy] != _MVYT(b->mv0))) {
+        return false;
+    }
+    if (f->trace) {
+        __atomic_fetch_add(&f->taken[level], 1, __ATOMIC_RELAXED);
+    }
+    if (level) {
+        me->x_hme_level1_search_center[ref][ix][iy] = _MVXT(b->mv1);
+        me->y_hme_level1_search_center[ref][ix][iy] = _MVYT(b->mv1);
+        me->hme_level1_sad[ref][ix][iy]             = b->sad1;
+    } else {
+        me->x_hme_level0_search_center[ref][ix][iy] = _MVXT(b->mv0);
+        me->y_hme_level0_search_center[ref][ix][iy] = _MVYT(b->mv0);
+        me->hme_level0_sad[ref][ix][iy]             = b->sad0;
+    }
+    return true;
+}
+
+bool svt_gpu_hme_enabled(const SequenceControlSet* scs) {
+    if (!scs->static_config.rk3588_fast) {
+        return false;
+    }
+    const char* level = getenv("SVT_AV2_RK3588_GPU");
+    return level && (!strcmp(level, "3") || !strcmp(level, "4"));
+}
+
 void svt_gpu_submit(SvtGpuMe** state, PictureParentControlSet* pcs) {
     svt_gpu_frame_free(&pcs->gpu_me_frame);
     if (!pcs->scs->static_config.rk3588_fast || pcs->slice_type == I_SLICE || pcs->frame_resize_enabled ||
@@ -216,7 +498,7 @@ void svt_gpu_submit(SvtGpuMe** state, PictureParentControlSet* pcs) {
     }
     if (!*state) {
         const char* level = getenv("SVT_AV2_RK3588_GPU");
-        if (!level || (strcmp(level, "1") && strcmp(level, "2"))) {
+        if (!level || level[0] < '1' || level[0] > '4' || level[1]) {
             return;
         }
         *state = calloc(1, sizeof(**state));
@@ -243,16 +525,46 @@ void svt_gpu_submit(SvtGpuMe** state, PictureParentControlSet* pcs) {
     if (!f) {
         return;
     }
-    f->width    = pic->width;
-    f->height   = pic->height;
-    f->cols     = f->width / 16;
-    f->blocks   = f->cols * (f->height / 16);
-    f->refs     = pcs->av2_cm->ref_frames_info.num_total_refs > 1 ? 2 : 1;
-    f->search_w = g->level == 1 ? 32 : 48;
-    f->search_h = g->level == 1 ? 16 : 32;
-    f->picture  = pcs->picture_number;
-    f->best     = malloc(f->refs * f->blocks * sizeof(*f->best));
-    if (!f->best || !enqueue_search(g, f, pcs)) {
+    f->width   = pic->width;
+    f->height  = pic->height;
+    f->picture = pcs->picture_number;
+    bool ok;
+    if (g->level >= 3) {
+        if (!g->settings) {
+            g->settings = calloc(1, sizeof(*g->settings));
+        }
+        if (!g->settings || !pcs->enable_hme_flag || !pcs->enable_hme_level0_flag || pic->width < 128 ||
+            pic->height < 128 || (pic->width & 3) || (pic->height & 3)) {
+            free(f);
+            return;
+        }
+        svt_aom_sig_deriv_me(pcs->scs, pcs, g->settings);
+        if (g->settings->reduce_hme_l0_sr_th_min || g->settings->reduce_hme_l0_sr_th_max ||
+            g->settings->num_hme_sa_w != 2 || g->settings->num_hme_sa_h != 2 ||
+            g->settings->hme_search_method != SUB_SAD_SEARCH) {
+            free(f);
+            return;
+        }
+
+        f->cols   = f->width / 64;
+        f->blocks = f->cols * (f->height / 64);
+        f->refs   = pcs->av2_cm->ref_frames_info.num_total_refs;
+        if (f->refs > 2) {
+            f->refs = 2;
+        }
+        f->refine = g->level == 4;
+        f->hme    = calloc(f->blocks * f->refs * 4, sizeof(*f->hme));
+        ok        = f->refs <= INTER_REFS_PER_FRAME && f->hme && enqueue_hme(g, f, pcs);
+    } else {
+        f->cols     = f->width / 16;
+        f->blocks   = f->cols * (f->height / 16);
+        f->refs     = pcs->av2_cm->ref_frames_info.num_total_refs > 1 ? 2 : 1;
+        f->search_w = g->level == 1 ? 32 : 48;
+        f->search_h = g->level == 1 ? 16 : 32;
+        f->best     = malloc(f->refs * f->blocks * sizeof(*f->best));
+        ok          = f->best && enqueue_search(g, f, pcs);
+    }
+    if (!ok) {
         SVT_WARN("GPU ME submission failed, retaining CPU search\n");
         g->level = 0;
         svt_gpu_frame_free(&f);
@@ -264,17 +576,7 @@ void svt_gpu_submit(SvtGpuMe** state, PictureParentControlSet* pcs) {
 }
 
 void svt_gpu_merge(SvtGpuFrame* f, MeContext* me, int ref, uint32_t x, uint32_t y) {
-    if ((unsigned)ref >= f->refs || me->me_search_method != SUB_SAD_SEARCH) {
-        return;
-    }
-    // Enqueue precedes the segment FIFO. Independent ME workers may all wait
-    // for the same event. Publish completion only after the host read finishes.
-    int status = __atomic_load_n(&f->status, __ATOMIC_ACQUIRE);
-    if (!status) {
-        status = clWaitForEvents(1, &f->ready) == CL_SUCCESS ? 1 : -1;
-        __atomic_store_n(&f->status, status, __ATOMIC_RELEASE);
-    }
-    if (status < 0) {
+    if (f->hme || (unsigned)ref >= f->refs || me->me_search_method != SUB_SAD_SEARCH || !gpu_wait(f)) {
         return;
     }
 

@@ -45,7 +45,17 @@ def run(encoder, root, level, trace):
         raise RuntimeError(log)
     if ("GPU ME enabled" in log) != bool(level):
         raise RuntimeError(log)
-    if trace:
+    if trace and level >= 3:
+        rows = re.findall(r"GPU HME picture .*? L0 (\d+) L1 (\d+) total (\d+) (\d+) late (\d+) (\d+)", log)
+        if not rows:
+            raise RuntimeError(log)
+        coarse, refined, total0, total1, late0, late1 = map(sum, zip(*(map(int, row) for row in rows)))
+        if coarse + late0 > total0 or refined + late1 > total1 or (level == 3 and refined):
+            raise RuntimeError(log)
+        print(f"Level {level} GPU quadrants L0 {coarse}/{total0}, L1 {refined}/{total1}")
+        if not coarse or (level == 4 and not refined):
+            raise RuntimeError("No GPU search results consumed. Check the OpenCL device and queue load.")
+    elif trace:
         window = "32x16" if level == 1 else "48x32"
         rows = re.findall(rf"window {window} checked (\d+) changed (\d+) mismatch (\d+)", log)
         if not rows:
@@ -71,6 +81,10 @@ def main():
                 raise RuntimeError("No bitstream change on the pan fixture")
             if stream != run(args.encoder, root, level, False):
                 raise RuntimeError("Repeated GPU encode produced a different bitstream")
+        for level in (3, 4):
+            stream = run(args.encoder, root, level, True)
+            if stream != base or run(args.encoder, root, level, False) != base:
+                raise RuntimeError(f"Level {level} changed the CPU bitstream")
     print("OpenCL ME smoke test passed")
 
 

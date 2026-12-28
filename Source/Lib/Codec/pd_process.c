@@ -3863,7 +3863,9 @@ SvtErrorType svt_aom_send_picture_out(SequenceControlSet* scs, PictureParentCont
     }
 
 #if defined(SVT_AV2_OPENCL_ME)
-    svt_gpu_submit(&ctx->gpu_me, pcs);
+    if (!svt_gpu_hme_enabled(scs)) {
+        svt_gpu_submit(&ctx->gpu_me, pcs);
+    }
 #endif
     for (uint32_t segment_index = 0; segment_index < pcs->me_segments_total_count; ++segment_index) {
         // Get Empty Results Object
@@ -4647,6 +4649,38 @@ static SvtErrorType process_pics(SequenceControlSet* scs, PictureDecisionContext
         }
     }
 
+#if defined(SVT_AV2_OPENCL_ME)
+    // Let the CPU start on the first quarter of the mini-GOP. Its long
+    // reference distances would otherwise hold up many smaller GPU jobs.
+    // A picture can enter HME as soon as the last writer of its downsampled
+    // planes and those of its references finishes temporal filtering.
+    const bool gpu_hme = svt_gpu_hme_enabled(scs);
+    unsigned gpu_start[1 << MAX_TEMPORAL_LAYERS];
+    if (gpu_hme) {
+        for (unsigned i = 0; i < mg_size; ++i) {
+            PictureParentControlSet* pic = ctx->mg_pictures_array[i];
+            svt_gpu_frame_free(&pic->gpu_me_frame);
+            gpu_start[i] = mg_size + 1;
+            if (i < (mg_size + 3) / 4 || pic->slice_type == I_SLICE || svt_aom_is_delayed_intra(pic))
+                continue;
+            unsigned last = 0;
+            for (unsigned j = 0; j < mg_size; ++j) {
+                PictureParentControlSet* dep = ctx->mg_pictures_array_disp_order[j];
+                if (!dep->tf_ctrls.enabled)
+                    continue;
+                if (dep == pic)
+                    last = j + 1;
+                for (int r = 0; r < pic->av2_cm->ref_frames_info.num_total_refs && r < 2; ++r)
+                    if (pic->ref_pa_pic_ptr_array[r] == dep->pa_ref_pic_wrapper)
+                        last = j + 1;
+            }
+            gpu_start[i] = last;
+            if (!last)
+                svt_gpu_submit(&ctx->gpu_me, pic);
+        }
+    }
+#endif
+
     //Do TF loop in display order
     for (uint32_t pic_i = 0; pic_i < mg_size; ++pic_i) {
         pcs = ctx->mg_pictures_array_disp_order[pic_i];
@@ -4669,6 +4703,13 @@ static SvtErrorType process_pics(SequenceControlSet* scs, PictureDecisionContext
                 }
             }
         }
+#if defined(SVT_AV2_OPENCL_ME)
+        if (gpu_hme) {
+            for (unsigned i = 0; i < mg_size; ++i)
+                if (gpu_start[i] == pic_i + 1)
+                    svt_gpu_submit(&ctx->gpu_me, ctx->mg_pictures_array[i]);
+        }
+#endif
     }
 
     if (ctx->prev_delayed_intra) {
