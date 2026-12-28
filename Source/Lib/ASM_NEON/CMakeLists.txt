@@ -23,6 +23,7 @@ target_sources(
   PUBLIC av2_hybrid_fwd_txfm_neon.c
   PUBLIC av2_warp_affine_lbd_neon.c
   PUBLIC avm_encodetxb_neon.c
+  PUBLIC avm_highbd_wiener_convolve_neon.c
   PUBLIC avm_highbd_subtract_block_neon.c
   PUBLIC avm_highbd_variance_neon.c
   PUBLIC blend_a64_mask_neon.c
@@ -36,6 +37,7 @@ target_sources(
   PUBLIC dav1d_asm.S
   PUBLIC dav1d_util.S
   PUBLIC encodetxb_neon.c
+  PUBLIC gdf_block_neon.c
   PUBLIC hadamard_path_neon.c
   PUBLIC highbd_convolve_neon.c
   PUBLIC highbd_intra_prediction_neon.c

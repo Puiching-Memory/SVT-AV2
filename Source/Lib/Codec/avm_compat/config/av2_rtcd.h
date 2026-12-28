@@ -952,6 +952,9 @@ void av2_convolve_symmetric_highbd_c(const uint16_t* dgd, int stride, const Nons
 void av2_convolve_symmetric_highbd_avx2(const uint16_t* dgd, int stride, const NonsepFilterConfig* filter_config,
                                         const int16_t* filter, uint16_t* dst, int dst_stride, int bit_depth,
                                         int block_row_begin, int block_row_end, int block_col_begin, int block_col_end);
+void av2_convolve_symmetric_highbd_neon(const uint16_t* dgd, int stride, const NonsepFilterConfig* filter_config,
+                                        const int16_t* filter, uint16_t* dst, int dst_stride, int bit_depth,
+                                        int block_row_begin, int block_row_end, int block_col_begin, int block_col_end);
 RTCD_EXTERN void (*av2_convolve_symmetric_highbd)(const uint16_t* dgd, int stride,
                                                   const NonsepFilterConfig* filter_config, const int16_t* filter,
                                                   uint16_t* dst, int dst_stride, int bit_depth, int block_row_begin,

@@ -1525,9 +1525,9 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
     SET_ONLY_C(avm_blend_a64_mask_lbd, avm_blend_a64_mask_lbd_c);
     SET_ONLY_C(av2_interp_cubic_rate_dist, av2_interp_cubic_rate_dist_c);
     SET_ONLY_C(calc_wienerns_ds_luma_420, calc_wienerns_ds_luma_420_c);
-    SET_ONLY_C(av2_convolve_symmetric_highbd, av2_convolve_symmetric_highbd_c);
+    SET_NEON(av2_convolve_symmetric_highbd, av2_convolve_symmetric_highbd_c, av2_convolve_symmetric_highbd_neon);
     SET_ONLY_C(av2_convolve_symmetric_subtract_center_highbd, av2_convolve_symmetric_subtract_center_highbd_c);
-    SET_ONLY_C(av2_convolve_symmetric_blk8x8_highbd, av2_convolve_symmetric_blk8x8_highbd_c);
+    SET_NEON(av2_convolve_symmetric_blk8x8_highbd, av2_convolve_symmetric_blk8x8_highbd_c, av2_convolve_symmetric_highbd_neon);
     SET_ONLY_C(av2_convolve_mixedsymmetric_highbd, av2_convolve_mixedsymmetric_highbd_c);
     SET_ONLY_C(av2_convolve_symmetric_dual_highbd, av2_convolve_symmetric_dual_highbd_c);
     SET_ONLY_C(av2_convolve_symmetric_dual_subtract_center_highbd, av2_convolve_symmetric_dual_subtract_center_highbd_c);
@@ -2303,7 +2303,7 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
     SET_ONLY_C(compute_distortion_block_lbd, compute_distortion_block_lbd_c);
 
     SET_ONLY_C(gdf_set_lap_and_cls_unit, gdf_set_lap_and_cls_unit_c);
-    SET_ONLY_C(gdf_inference_unit, gdf_inference_unit_c);
+    SET_NEON(gdf_inference_unit, gdf_inference_unit_c, gdf_inference_unit_neon);
     SET_ONLY_C(gdf_compensation_unit, gdf_compensation_unit_c);
     SET_ONLY_C(gdf_rdo_error_unit, gdf_rdo_error_unit_c);
 
