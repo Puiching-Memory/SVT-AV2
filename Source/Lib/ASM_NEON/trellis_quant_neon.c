@@ -67,6 +67,9 @@ static const uint8_t kZeroCostByteOffsets[16] = {
   16, 17, 16, 17,
 };
 
+#if defined(SVT_AV2_DOTPROD_ASM) && AV2_PROB_COST_SHIFT == 9
+#define SVT_AV2_TCQ_ASM 1
+#else
 static const uint8_t kPermAbsLevel0033[16] = {
    0,  1,  2,  3,
    0,  1,  2,  3,
@@ -119,6 +122,7 @@ static const uint8_t kExtractLevel[16] = {
 static const uint8_t kExtractPrevId[8] = {
   3, 11, 23, 31, 7, 15, 19, 27,
 };
+#endif
 // clang-format on
 
 static AVM_FORCE_INLINE int get_dqv(const int32_t* dequant, int coeff_idx, const qm_val_t* iqmatrix) {
@@ -559,6 +563,19 @@ static AVM_FORCE_INLINE void rates_lf(const LV_MAP_COEFF_COST* txb_costs, const 
     }
 }
 
+#if defined(SVT_AV2_TCQ_ASM)
+uint8x8_t svt_tcq_decide8(const tcq_node_t* prev, tcq_node_t* out, uint8_t* levels, int8_t* ids, const uint32x4_t* rates,
+                          int try_eob, unsigned clamp_level, uint32x4_t rz0, uint32x4_t rz1, uint32x2_t re,
+                          int64x2_t d01, int64x2_t d23, uint32x4_t lvl, uint32x2_t rdmult, uint8x8_t orig);
+
+static AVM_FORCE_INLINE void decide_update(const tcq_node_t* prev, const uint32x4_t r[4], uint32x4_t rz0,
+                                           uint32x4_t rz1, uint32x2_t re, int64x2_t d01, int64x2_t d23, uint32x4_t lvl,
+                                           int try_eob, uint32x2_t v_rdm, tcq_node_t* decision, uint8x8_t* orig,
+                                           uint8_t* lev_new, int8_t* prev_st) {
+    *orig = svt_tcq_decide8(prev, decision, lev_new, prev_st, r, try_eob, MAX_VAL_BR_CTX, rz0, rz1, re,
+                            d01, d23, lvl, v_rdm, *orig);
+}
+#else
 static AVM_FORCE_INLINE int64x2_t rd_cost(int64x2_t prev_rdcost, int32x2_t rate, int64x2_t distortion,
                                           uint32x2_t v_rdm) {
     const int64x2_t rd_cost = vreinterpretq_s64_u64(vmull_u32(vreinterpret_u32_s32(rate), v_rdm));
@@ -772,6 +789,8 @@ static AVM_FORCE_INLINE void decide_update(const tcq_node_t* prev, const uint32x
     // Out-of-range TBL indices (0xFF = new eob) give 0; OR in the -1.
     *orig = vorr_u8(vtbl1_u8(*orig, id), vcge_u8(id, vdup_n_u8(0x80)));
 }
+
+#endif // SVT_AV2_TCQ_ASM
 
 void av2_trellis_loop_diagonal_st8_neon(const struct tcq_param_t* p, int scan_hi, int scan_lo,
                                         struct tcq_ctx_t* tcq_ctx, struct tcq_node_t* trellis) {

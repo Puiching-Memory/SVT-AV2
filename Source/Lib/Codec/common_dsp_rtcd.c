@@ -1805,7 +1805,11 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
 
     SET_ONLY_C(av2_highbd_warp_affine, av2_highbd_warp_affine_c);
     SET_ONLY_C(av2_ext_highbd_warp_affine, av2_ext_highbd_warp_affine_c);
+#if defined(SVT_AV2_DOTPROD_ASM)
+    SET_FUNCTIONS_NEON(av2_warp_affine_lbd, av2_warp_affine_lbd_c, av2_warp_affine_lbd_neon, 0, av2_warp_affine_lbd_neon_dotprod, av2_warp_affine_lbd_neon_i8mm, av2_warp_affine_lbd_sve, 0);
+#else
     SET_NEON_NEON_I8MM_SVE(av2_warp_affine_lbd, av2_warp_affine_lbd_c, av2_warp_affine_lbd_neon, av2_warp_affine_lbd_neon_i8mm, av2_warp_affine_lbd_sve);
+#endif
     SET_ONLY_C(av2_ext_warp_affine_lbd, av2_ext_warp_affine_lbd_c);
 
     // AV2 generic deblocking filter, ported from AVM. No NEON kernel exists in AVM.
@@ -2324,6 +2328,9 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
     SET_ONLY_C(av2_wienerns_gather_features_1x16, av2_wienerns_gather_features_1x16_c);
     SET_ONLY_C(avm_highbd_8_mse16x16, avm_highbd_8_mse16x16_c);
     SET_ONLY_C(av2_tx_cache_hash, av2_tx_cache_hash_c);
+#if defined(SVT_AV2_TX_CRC32)
+    SET_FUNCTION(av2_tx_cache_hash, av2_tx_cache_hash_crc32, SVT_CPU_FLAGS_ARM_CRC32);
+#endif
     SET_ONLY_C(av2_fwd_cross_chroma_tx_block, av2_fwd_cross_chroma_tx_block_c);
     SET_ONLY_C(av2_inv_cross_chroma_tx_block, av2_inv_cross_chroma_tx_block_c);
     SET_ONLY_C(av2_highbd_block_error, av2_highbd_block_error_c);

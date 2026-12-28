@@ -80,9 +80,16 @@ static inline int16x8_t horizontal_filter_8x1_f8(const uint8x16_t in, int sx, in
     return vreinterpretq_s16_u16(res);
 }
 
+#if defined(SVT_AV2_DOTPROD_ASM) && WARPEDDIFF_PREC_BITS == 10 && ROUND0_BITS == 3 && FILTER_BITS == 7
+#define SVT_WARP_DOTPROD 1
+extern const uint8_t svt_kDotProdPermuteTbl[48];
+void svt_warp_horiz_8x15_dotprod(const uint8_t* src, int stride, int16x8_t* tmp, int sx, int alpha, int beta,
+                                 const int16_t filters[][8], const uint8_t* permute);
+#endif
+
 static AOM_FORCE_INLINE void warp_affine_horizontal_neon(const uint8_t* ref, int width, int height, int stride,
                                                          int p_height, int16_t alpha, int16_t beta, const int64_t x4,
-                                                         const int64_t y4, const int i, int16x8_t tmp[]) {
+                                                         const int64_t y4, const int i, int16x8_t tmp[], bool dotprod) {
     const int height_limit = AOMMIN(8, p_height - i) + 7;
 
     int32_t ix4 = (int32_t)(x4 >> WARPEDMODEL_PREC_BITS);
@@ -93,6 +100,17 @@ static AOM_FORCE_INLINE void warp_affine_horizontal_neon(const uint8_t* ref, int
         (WARPEDPIXEL_PREC_SHIFTS * 3 << WARPEDDIFF_PREC_BITS);
     sx4 &= ~((1 << WARP_PARAM_REDUCE_BITS) - 1);
 
+#if defined(SVT_WARP_DOTPROD)
+    // The assembly consumes a 16-byte window in each of 15 rows. Delegate
+    // clipping, edge extension and partial blocks to the original path.
+    if (dotprod && height_limit == 15 && ix4 >= 7 && ix4 <= width - 9 && iy4 >= 7 && iy4 <= height - 8) {
+        svt_warp_horiz_8x15_dotprod(ref + (ptrdiff_t)(iy4 - 7) * stride + ix4 - 7, stride, tmp, sx4 - 3 * beta,
+                                    alpha, beta, av2_warped_filter, svt_kDotProdPermuteTbl);
+        return;
+    }
+#else
+    (void)dotprod;
+#endif
     if (warp_affine_special_case(ref, ix4, iy4, width, height, stride, height_limit, tmp)) {
         return;
     }
@@ -158,10 +176,11 @@ static inline void vertical_filter_8x1_f8(const int16x8_t* src, int32x4_t* res_l
     *res_high = horizontal_add_4d_s32x4(m4567_pairs);
 }
 
-void av2_warp_affine_lbd_neon(const int32_t* mat, const uint8_t* ref, int width, int height, int stride, uint8_t* pred,
-                              int p_col, int p_row, int p_width, int p_height, int p_stride, int subsampling_x,
-                              int subsampling_y, ConvolveParams* conv_params, int16_t alpha, int16_t beta,
-                              int16_t gamma, int16_t delta) {
+static AOM_FORCE_INLINE void warp_affine_lbd(const int32_t* mat, const uint8_t* ref, int width, int height, int stride,
+                                             uint8_t* pred, int p_col, int p_row, int p_width, int p_height,
+                                             int p_stride, int subsampling_x, int subsampling_y,
+                                             ConvolveParams* conv_params, int16_t alpha, int16_t beta, int16_t gamma,
+                                             int16_t delta, bool dotprod) {
     const int       w0               = conv_params->fwd_offset;
     const int       w1               = conv_params->bck_offset;
     const int       is_compound      = conv_params->is_compound;
@@ -185,7 +204,7 @@ void av2_warp_affine_lbd_neon(const int32_t* mat, const uint8_t* ref, int width,
             const int64_t y4 = dst_y >> subsampling_y;
 
             int16x8_t tmp[15];
-            warp_affine_horizontal_neon(ref, width, height, stride, p_height, alpha, beta, x4, y4, i, tmp);
+            warp_affine_horizontal_neon(ref, width, height, stride, p_height, alpha, beta, x4, y4, i, tmp, dotprod);
             warp_affine_vertical(pred,
                                  p_height,
                                  p_stride,
@@ -205,3 +224,55 @@ void av2_warp_affine_lbd_neon(const int32_t* mat, const uint8_t* ref, int width,
         }
     }
 }
+
+void av2_warp_affine_lbd_neon(const int32_t* mat, const uint8_t* ref, int width, int height, int stride, uint8_t* pred,
+                              int p_col, int p_row, int p_width, int p_height, int p_stride, int subsampling_x,
+                              int subsampling_y, ConvolveParams* conv_params, int16_t alpha, int16_t beta,
+                              int16_t gamma, int16_t delta) {
+    warp_affine_lbd(mat,
+                    ref,
+                    width,
+                    height,
+                    stride,
+                    pred,
+                    p_col,
+                    p_row,
+                    p_width,
+                    p_height,
+                    p_stride,
+                    subsampling_x,
+                    subsampling_y,
+                    conv_params,
+                    alpha,
+                    beta,
+                    gamma,
+                    delta,
+                    false);
+}
+
+#if HAVE_NEON_DOTPROD
+void av2_warp_affine_lbd_neon_dotprod(const int32_t* mat, const uint8_t* ref, int width, int height, int stride,
+                                      uint8_t* pred, int p_col, int p_row, int p_width, int p_height, int p_stride,
+                                      int subsampling_x, int subsampling_y, ConvolveParams* conv_params, int16_t alpha,
+                                      int16_t beta, int16_t gamma, int16_t delta) {
+    warp_affine_lbd(mat,
+                    ref,
+                    width,
+                    height,
+                    stride,
+                    pred,
+                    p_col,
+                    p_row,
+                    p_width,
+                    p_height,
+                    p_stride,
+                    subsampling_x,
+                    subsampling_y,
+                    conv_params,
+                    alpha,
+                    beta,
+                    gamma,
+                    delta,
+                    true);
+}
+#endif

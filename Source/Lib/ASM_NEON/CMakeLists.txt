@@ -75,3 +75,8 @@ target_include_directories(
 # https://cmake.org/cmake/help/git-master/policy/CMP0119.html
 # set_source_files_properties(dav1d_asm.S dav1d_util.S itx.S PROPERTIES LANGUAGE
 #                                                                       C)
+
+if(ENABLE_ARM_CRC32 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_sources(ASM_NEON PRIVATE tx_cache_crc32.S)
+    target_compile_definitions(CODEC PRIVATE SVT_AV2_TX_CRC32=1)
+endif()

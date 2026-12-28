@@ -109,6 +109,9 @@ elseif(NOT COMPILE_C_ONLY AND HAVE_ARM_PLATFORM)
     set(SVE2_DEFAULT_FLAG "-march=armv9-a+i8mm+sve2") # SVE2 is a v9-only feature
 
     option(ENABLE_NEON "Enables Neon optimizations on AArch64 targets." ON)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        option(ENABLE_ARM_CRC32 "Enable runtime-dispatched AArch64 CRC32C for the transform cache" ON)
+    endif()
     option(ENABLE_NEON_RDM
       "Enables Armv8.1-A Neon RDM optimizations on AArch64 targets." ON)
     option(ENABLE_NEON_DOTPROD
