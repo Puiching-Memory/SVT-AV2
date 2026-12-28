@@ -4657,6 +4657,7 @@ static SvtErrorType process_pics(SequenceControlSet* scs, PictureDecisionContext
     const bool gpu_hme = svt_gpu_hme_enabled(scs);
     unsigned gpu_start[1 << MAX_TEMPORAL_LAYERS];
     if (gpu_hme) {
+        svt_gpu_hme_clear(ctx->gpu_me);
         for (unsigned i = 0; i < mg_size; ++i) {
             PictureParentControlSet* pic = ctx->mg_pictures_array[i];
             svt_gpu_frame_free(&pic->gpu_me_frame);

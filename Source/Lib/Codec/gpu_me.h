@@ -28,6 +28,7 @@ bool svt_gpu_hme_pick(struct SvtGpuFrame* f, const SvtGpuHme* result, struct MeC
 void svt_gpu_submit(struct SvtGpuMe** state, struct PictureParentControlSet* pcs);
 void svt_gpu_merge(struct SvtGpuFrame* frame, struct MeContext* me, int ref, uint32_t x, uint32_t y);
 void svt_gpu_frame_free(struct SvtGpuFrame** frame);
+void svt_gpu_hme_clear(struct SvtGpuMe* g);
 void svt_gpu_me_free(struct SvtGpuMe* state);
 
 #endif

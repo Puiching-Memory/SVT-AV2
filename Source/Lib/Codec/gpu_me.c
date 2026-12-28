@@ -20,6 +20,13 @@
 // One in-order queue per picture-decision worker. Inputs are copied at enqueue
 // time so neither the OpenCL implementation nor a recycled picture borrows a
 // reference surface. Only the output and completion event live on the PCS.
+enum { HME_CACHE_SIZE = 8 };
+
+typedef struct HmePlane {
+    const PictureBufferDesc* pic;
+    cl_mem                   data;
+} HmePlane;
+
 typedef struct SvtGpuMe {
     cl_context       context;
     cl_command_queue queue;
@@ -28,6 +35,8 @@ typedef struct SvtGpuMe {
     unsigned         submitted;
     bool             trace;
     MeContext*       settings;
+    HmePlane         cache[HME_CACHE_SIZE];
+    unsigned         next, hits, uploads, bypassed;
 } SvtGpuMe;
 
 typedef struct SvtGpuFrame {
@@ -193,9 +202,28 @@ static bool init_gpu(SvtGpuMe* g) {
     return true;
 }
 
+// Picture objects can be recycled at the next mini-GOP. Drop our retained
+// handles there. Enqueued commands hold their own OpenCL references.
+void svt_gpu_hme_clear(SvtGpuMe* g) {
+    if (!g) {
+        return;
+    }
+    for (unsigned i = 0; i < HME_CACHE_SIZE; ++i) {
+        if (g->cache[i].data) {
+            clReleaseMemObject(g->cache[i].data);
+        }
+        g->cache[i] = (HmePlane){0};
+    }
+    g->next = 0;
+}
+
 void svt_gpu_me_free(SvtGpuMe* g) {
     if (!g) {
         return;
+    }
+    svt_gpu_hme_clear(g);
+    if (g->trace && g->level >= 3) {
+        SVT_INFO("GPU HME low motion %u ref uploads %u reused %u\n", g->bypassed, g->uploads, g->hits);
     }
     if (g->submitted) {
         SVT_INFO("GPU ME submitted %u frames\n", g->submitted);
@@ -321,6 +349,64 @@ static cl_mem copy_plane(SvtGpuMe* g, const PictureBufferDesc* p, unsigned w, un
         g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size, p->y_buffer - border * (p->y_stride + 1), NULL);
 }
 
+// Only cache references, whose last possible TF writer was checked in
+// process_pics(). The current source is copied once per submitted picture.
+static cl_mem reference_plane(SvtGpuMe* g, const PictureBufferDesc* p, unsigned w, unsigned h) {
+    if (!p || p->width != w || p->height != h) {
+        return NULL;
+    }
+    for (unsigned i = 0; i < HME_CACHE_SIZE; ++i) {
+        if (g->cache[i].pic == p && clRetainMemObject(g->cache[i].data) == CL_SUCCESS) {
+            ++g->hits;
+            return g->cache[i].data;
+        }
+    }
+    cl_mem data = copy_plane(g, p, w, h, p->border);
+    if (data && clRetainMemObject(data) == CL_SUCCESS) {
+        HmePlane* slot = &g->cache[g->next++ % HME_CACHE_SIZE];
+        if (slot->data) {
+            clReleaseMemObject(slot->data);
+        }
+        *slot = (HmePlane){p, data};
+        ++g->uploads;
+    }
+    return data;
+}
+
+// Sample one luma value per 16x16 full-resolution tile. When both references
+// differ by less than one code value on average, let the CPU apply its usual
+// zero-motion early exits. This test only routes work and never changes MVs.
+static bool low_motion(const PictureParentControlSet* pcs) {
+    const PaReferenceObject* obj = pcs->pa_ref_pic_wrapper->object_ptr;
+    const PictureBufferDesc* src = obj->sixteenth_downsampled_picture_ptr;
+    if (!src || !src->y_buffer || !src->width || !src->height) {
+        return true;
+    }
+    const unsigned threshold = ((src->width + 3u) / 4) * ((src->height + 3u) / 4);
+    for (int r = 0; r < 2 && r < pcs->av2_cm->ref_frames_info.num_total_refs; ++r) {
+        if (!pcs->ref_pa_pic_ptr_array[r]) {
+            return true;
+        }
+        const PaReferenceObject* refobj = pcs->ref_pa_pic_ptr_array[r]->object_ptr;
+        const PictureBufferDesc* ref    = refobj->sixteenth_downsampled_picture_ptr;
+        if (!ref || !ref->y_buffer || ref->width != src->width || ref->height != src->height) {
+            return true;
+        }
+        unsigned sum = 0;
+        for (unsigned y = 0; y < src->height; y += 4) {
+            const uint8_t* a = src->y_buffer + y * src->y_stride;
+            const uint8_t* b = ref->y_buffer + y * ref->y_stride;
+            for (unsigned x = 0; x < src->width; x += 4) {
+                sum += abs((int)a[x] - b[x]);
+            }
+            if (sum >= threshold) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool enqueue_hme(SvtGpuMe* g, SvtGpuFrame* f, PictureParentControlSet* pcs) {
     const bool         refine = g->level == 4;
     const unsigned     w = f->width / 4, h = f->height / 4;
@@ -350,8 +436,8 @@ static bool enqueue_hme(SvtGpuMe* g, SvtGpuFrame* f, PictureParentControlSet* pc
         }
         f->window[r][0]       = sw;
         f->window[r][1]       = sh;
-        cl_mem b              = copy_plane(g, ref, w, h, ref->border);
-        cl_mem b1             = refine ? copy_plane(g, ref1, w * 2, h * 2, ref1->border) : NULL;
+        cl_mem b              = reference_plane(g, ref, w, h);
+        cl_mem b1             = refine ? reference_plane(g, ref1, w * 2, h * 2) : NULL;
         ok                    = b && ref->border >= 16 && (!refine || (b1 && ref1->border >= 32));
         const cl_mem inputs[] = {a, b, refine ? a1 : a, refine ? b1 : b, out};
         const cl_int params[] = {src->y_stride,
@@ -507,10 +593,6 @@ void svt_gpu_submit(SvtGpuMe** state, PictureParentControlSet* pcs) {
         }
         (*state)->level = level[0] - '0';
         (*state)->trace = getenv("SVT_AV2_RK3588_GPU_TRACE") != NULL;
-        if (!init_gpu(*state)) {
-            SVT_WARN("OpenCL ME unavailable, retaining CPU search\n");
-            (*state)->level = 0;
-        }
     }
     SvtGpuMe* g = *state;
     if (!g->level) {
@@ -519,6 +601,15 @@ void svt_gpu_submit(SvtGpuMe** state, PictureParentControlSet* pcs) {
 
     PictureBufferDesc* pic = pcs->enhanced_pic;
     if (pic->width < 16 || pic->height < 16 || pic->width > 8192 || pic->height > 8192) {
+        return;
+    }
+    if (g->level >= 3 && low_motion(pcs)) {
+        ++g->bypassed;
+        return;
+    }
+    if (!g->kernel && !init_gpu(g)) {
+        SVT_WARN("OpenCL ME unavailable, retaining CPU search\n");
+        g->level = 0;
         return;
     }
     SvtGpuFrame* f = calloc(1, sizeof(*f));
