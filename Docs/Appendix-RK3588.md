@@ -218,9 +218,9 @@ fixed CRF. They do not establish equal-bitrate quality or real-time latency.
 
 ## Experimental RK3588 OpenCL search
 
-This optional path adds a second set of integer-pel candidates to the M5
-fast profile. It trades GPU time for search coverage. The CPU still runs
-the adaptive search around its hierarchical motion estimate.
+Choose levels 3 and 4 to offload CPU work in the M5 fast profile.
+Levels 1 and 2 add integer-pel candidates while keeping the full CPU
+search. All four levels use the same executable.
 
 The build requires OpenCL headers and a loader. The GPU kernel uses the Arm
 8-bit integer dot-product and accumulate extensions. The board test used
@@ -243,6 +243,9 @@ process startup even when the GPU search is disabled. Leave
 `SVT_AV2_RK3588_GPU` unset or set it to 0 for the CPU baseline. A missing
 device or a kernel build or submission failure keeps the CPU search active.
 Inspect the log for the device name and the number of frames submitted.
+Low-motion input can bypass initialization entirely at levels 3 and 4.
+
+### Additional full-resolution search
 
 | SVT_AV2_RK3588_GPU | Horizontal offsets | Vertical offsets | Maximum candidates per block per reference |
 |---|---:|---:|---:|
@@ -265,7 +268,7 @@ recomputes the SAD of each GPU winner on the CPU. Leave it unset for timing.
 The smoke test compares repeated encodes with and without tracing, checks
 both search windows and verifies that the candidates change the output.
 
-### Board measurements
+### Additional search measurements
 
 Each row uses the same executable, 720p I420 at 25 fps, preset 5 with
 `--rk3588-fast 1`, CRF 140 and a key interval of 50. Camera and aerial
@@ -295,3 +298,84 @@ Interpolating PSNR linearly against log file size at the CPU baseline of
 192,896 bytes suggests about +0.030 dB. This two-point estimate applies
 only to this clip. It cannot establish a BD-rate gain. Keep the GPU path
 opt-in while evaluating more content and lower-overhead scheduling.
+
+### Offloading hierarchical motion estimation
+
+Use `SVT_AV2_RK3588_GPU=3` or `4` with the same OpenCL build and
+`--rk3588-fast 1`. These modes replace CPU search work. Levels 1 and 2
+remain available for the additional full-resolution search experiment.
+
+```sh
+SVT_AV2_RK3588=1 SVT_AV2_RK3588_GPU=4 ./Bin/Release/svtav2 \
+    -i input.yuv -w 1280 -h 720 --fps-num 25 --fps-denom 1 -n 150 \
+    --preset 5 --rk3588-fast 1 --crf 140 --keyint 50 -b hme.ivf
+```
+
+| Mode | Work done by GPU | CPU path |
+|---|---|---|
+| 3 | HME level 0, coarse search | Consume the four winning vectors and SADs, then refine |
+| 4 | HME levels 0 and 1, coarse search and first refinement | Consume both results when their search centres match |
+
+The CPU starts with the first quarter of each mini-GOP in coding order.
+The remaining pictures can use up to two GPU references. The producer
+tracks the last temporal filter that can modify the source or either
+reference. As soon as those downsampled planes are stable, it enqueues
+OpenCL work so it can overlap filtering and motion search on other
+pictures. The producer uploads the current luma planes once per
+submission and caches up to eight padded reference planes for the current
+mini-GOP. A workgroup of 64 lanes handles one of the four search regions
+in a complete 64×64 superblock.
+
+Before OpenCL initialization or submission, the producer samples one
+downscaled luma value per 16×16 full-resolution tile. If the mean absolute
+difference is below one code value for each available reference (up to
+two), it leaves the picture on the CPU to benefit from zero-motion early
+exits. This test only affects scheduling.
+
+The kernel uses the CPU search windows, alternate-row SAD scaling, border
+rules and raster-order tie break. Level 4 keeps the level 0 vector on
+the GPU to search the next 8×3 window. It returns both stages in one
+read per reference. Workers check for completed events before acquiring
+the result. A late reference takes the CPU path. Edge blocks, unsupported
+layouts, and first refinements whose seed changed during pre-HME also
+use the CPU. The CPU still owns reference pruning, final integer search,
+subpixel search and coding decisions.
+
+Set `SVT_AV2_RK3588_GPU_TRACE=1` to count actual GPU results consumed.
+The L0 and L1 counters record individual quadrant searches for which
+the worker skipped the CPU kernel. The totals include only pictures
+submitted to OpenCL. Late counters record CPU fallbacks when a read
+had yet to finish. Each quadrant can contain a different number of
+candidate positions. Use CPU timers separately to measure the time saved.
+The smoke test checks GPU activity and byte equality with the CPU path
+for both new modes.
+
+### Offload measurements
+
+The same RK3588 ran all modes below with a single Release LTO binary
+on the three clips and settings described above. GPU tracing counted
+searches in levels 3 and 4. All resulting IVF files matched their CPU
+baselines byte for byte. Each timing is a single encoder-time run.
+
+| Clip | CPU fps | Mode | Test fps | Submitted frames | L0 skipped on CPU | L1 skipped on CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| Camera | 4.5192 | 4 | 4.5591 | 0 | 0 | 0 |
+| Aerial | 2.8065 | 4 | 2.7735 | 42 | 31,804 | 23,871 |
+| Pan | 2.9956 | 3 | 2.8772 | 36 | 50,884 | 0 |
+| Pan | 2.9956 | 4 | 2.9575 | 36 | 49,740 | 37,688 |
+
+The camera clip bypassed all 108 eligible pictures. The pan run in
+mode 4 reused 60 reference planes across 84 uploads. A second pan pair
+with tracing off ran mode 4 first at 2.9427 fps and CPU second at
+2.9797 fps. Scheduling on this shared board affects both throughput
+and the number of GPU results that arrive in time.
+
+A separate instrumented build without LTO measured cumulative CPU thread
+time on the 50-frame pan clip. Open-loop L0 and L1 together fell from
+465.8 to 427.0 ms. Submission used 207.1 ms, including 186.8 ms on the
+first call with OpenCL initialization. These timings include probe costs
+and exclude GPU execution time. A separate correctness pass replayed
+119,341 consumed quadrants on the CPU across pan and aerial, finding no
+vector or SAD differences. With the OpenCL loader present and no device,
+a 12-frame pan test also reproduced the CPU stream. Leave offload disabled
+by default until it provides a repeatable end-to-end speedup.
