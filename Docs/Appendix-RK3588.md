@@ -215,3 +215,83 @@ assembly. Relative to continuous M5 the file changed by +2.06% and luma PSNR
 by -0.025 dB. Each GOP has its own lookahead and rate control.
 All four outputs decoded to 150 displayed frames. These single runs compare
 fixed CRF. They do not establish equal-bitrate quality or real-time latency.
+
+## Experimental RK3588 OpenCL search
+
+This optional path adds a second set of integer-pel candidates to the M5
+fast profile. It trades GPU time for search coverage. The CPU still runs
+the adaptive search around its hierarchical motion estimate.
+
+The build requires OpenCL headers and a loader. The GPU kernel uses the Arm
+8-bit integer dot-product and accumulate extensions. The board test used
+the Mali-G610, the OpenCL 3.0 driver and an unprivileged account with
+access to the GPU. Configure the header directory and the loader path
+explicitly if the board lacks a development package.
+
+```sh
+cmake -S . -B build-gpu -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DSVT_AV2_OPENCL_ME=ON -DSVT_AV2_LTO=ON
+cmake --build build-gpu --parallel 6
+python3 Tools/test_rk3588_gpu.py --encoder ./Bin/Release/svtav2
+SVT_AV2_RK3588=1 SVT_AV2_RK3588_GPU=1 ./Bin/Release/svtav2 \
+    -i input.yuv -w 1280 -h 720 --fps-num 25 --fps-denom 1 -n 150 \
+    --preset 5 --rk3588-fast 1 --crf 140 --keyint 50 -b gpu.ivf
+```
+
+The CMake option defaults to OFF. An OpenCL build needs the loader at
+process startup even when the GPU search is disabled. Leave
+`SVT_AV2_RK3588_GPU` unset or set it to 0 for the CPU baseline. A missing
+device or a kernel build or submission failure keeps the CPU search active.
+Inspect the log for the device name and the number of frames submitted.
+
+| SVT_AV2_RK3588_GPU | Horizontal offsets | Vertical offsets | Maximum candidates per block per reference |
+|---|---:|---:|---:|
+| 1 | -16 to +15 | -8 to +7 | 512 |
+| 2 | -24 to +23 | -16 to +15 | 1536 |
+
+The picture-decision worker copies the current luma plane and up to the
+first two reference planes into OpenCL buffers. It queues the kernels and a
+non-blocking read before dispatching motion-estimation segments. One group
+of 128 work items finds the lowest full-row SAD for each complete 16×16
+block. Offsets are relative to zero motion, clipped to the visible frame.
+The search skips resized pictures. CPU workers wait at the first eligible
+merge, retain the original candidate on ties, and require improvement in
+both the existing subsampled SAD and the full-row SAD. Existing 8×8,
+32×32, 64×64 and temporal-filter searches keep their original paths.
+The GPU result is a candidate for subsequent pruning and mode decision.
+
+Set `SVT_AV2_RK3588_GPU_TRACE=1` for per-picture counts. This diagnostic
+recomputes the SAD of each GPU winner on the CPU. Leave it unset for timing.
+The smoke test compares repeated encodes with and without tracing, checks
+both search windows and verifies that the candidates change the output.
+
+### Board measurements
+
+Each row uses the same executable, 720p I420 at 25 fps, preset 5 with
+`--rk3588-fast 1`, CRF 140 and a key interval of 50. Camera and aerial
+each cover 150 frames. The pan stress case crops 50 frames of 1080p aerial
+video to 720p with a controlled shift of 20 pixels horizontally and 12
+vertically per frame, reversing after frame index 30. The GPU results
+include CPU search and candidate merging. Changes in complete IVF file
+size and decoded luma PSNR are relative to the CPU fast profile. AVM decoded
+every displayed frame. PSNR uses mean squared error over all luma samples.
+
+| Clip | CPU fps | Level 1 fps | Level 1 bytes | Level 1 Y dB | Level 2 fps | Level 2 bytes | Level 2 Y dB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Camera | 4.375 | 4.340 | −0.130% | −0.0063 | 4.195 | −0.271% | −0.0154 |
+| Aerial | 2.796 | 2.776 | +0.535% | +0.0317 | 2.748 | −0.027% | +0.0236 |
+| Pan | 2.899 | 2.788 | +1.009% | +0.0139 | 2.637 | +1.712% | +0.1017 |
+
+These are individual encoder-time runs on a shared board. The level 1 pan
+timing uses an isolated rerun because another check overlapped the first
+measurement. Both encodes produced identical files. Small speed differences
+may reflect scheduling noise. The two 150-frame CPU baselines reproduced
+the earlier fast-profile streams byte for byte. The smoke test also verified
+the SADs of 7,260 candidates per level, with zero mismatches.
+
+For the pan clip, level 2 at CRF 141 produced 190,895 bytes, 41.2250 dB
+and 2.705 fps. At CRF 140 it produced 196,198 bytes and 41.3401 dB.
+Interpolating PSNR linearly against log file size at the CPU baseline of
+192,896 bytes suggests about +0.030 dB. This two-point estimate applies
+only to this clip. It cannot establish a BD-rate gain. Keep the GPU path
+opt-in while evaluating more content and lower-overhead scheduling.
