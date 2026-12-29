@@ -63,7 +63,7 @@ typedef enum ATTRIBUTE_PACKED {
 } EncMode;
 
 // Fastest preset currently supported. Faster presets are mapped to it with a warning.
-#define SVT_AV2_MAX_SUPPORTED_PRESET ENC_M5
+#define SVT_AV2_MAX_SUPPORTED_PRESET ENC_M12
 
 #define DEFAULT -1
 
@@ -211,7 +211,7 @@ typedef struct SvtAv2EncConfiguration {
      * are mapped to SVT_AV2_MAX_SUPPORTED_PRESET with a warning.
      *
      * Min value is -2.
-     * Max value is SVT_AV2_MAX_SUPPORTED_PRESET (5).
+     * Max value is SVT_AV2_MAX_SUPPORTED_PRESET (12).
      * Default is 5.
      */
     int8_t enc_mode;

@@ -3313,8 +3313,10 @@ static void derive_tf_params(SequenceControlSet* scs) {
         tf_level = 2;
     } else if (enc_mode <= ENC_M7) {
         tf_level = 5;
-    } else {
+    } else if (enc_mode <= ENC_M10) {
         tf_level = 9;
+    } else {
+        tf_level = 0;
     }
     tf_controls(scs, tf_level);
 }
@@ -3713,8 +3715,10 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     // resize_mode may be updated,
     // so should call get_tpl_level() after validate_scaling_params()
     validate_scaling_params(scs);
-    scs->tpl = get_tpl(
-        scs->static_config.pred_structure, scs->static_config.resize_mode, scs->static_config.aq_mode, allintra);
+    scs->tpl = (!allintra && !rtc_tune && scs->static_config.enc_mode >= ENC_M12)
+        ? 0
+        : get_tpl(
+              scs->static_config.pred_structure, scs->static_config.resize_mode, scs->static_config.aq_mode, allintra);
     uint16_t subsampling_x = scs->subsampling_x;
     uint16_t subsampling_y = scs->subsampling_y;
     // Update picture width, and picture height
@@ -3979,10 +3983,12 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
             mrp_level = 1;
         } else if (scs->static_config.enc_mode <= ENC_M4) {
             mrp_level = 2;
-        } else if (scs->static_config.enc_mode <= ENC_M8) {
+        } else if (scs->static_config.enc_mode <= ENC_M7) {
             mrp_level = 6;
-        } else if (scs->static_config.enc_mode <= ENC_M9) {
+        } else if (scs->static_config.enc_mode <= ENC_M8) {
             mrp_level = scs->static_config.pred_structure == RANDOM_ACCESS ? 7 : 9;
+        } else if (scs->static_config.enc_mode <= ENC_M9) {
+            mrp_level = scs->static_config.pred_structure == RANDOM_ACCESS ? 9 : 9;
         } else {
             if (scs->static_config.encoder_bit_depth == SVT_EIGHT_BIT) {
                 mrp_level = scs->static_config.pred_structure == RANDOM_ACCESS ? 11 : 0;
@@ -3991,25 +3997,29 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
             }
         }
     }
-    const bool rk_fast_m5 = !scs->allintra && !scs->static_config.rtc && scs->static_config.enc_mode >= ENC_M5;
+    const bool    rk_ra_fast = !scs->allintra && !scs->static_config.rtc && scs->static_config.enc_mode >= ENC_M5;
+    const EncMode enc_mode   = scs->static_config.enc_mode;
     set_mrp_ctrl(scs, mrp_level);
     uint8_t implicit_ref_level = 0;
     // Implicit ref mapping is off for S-frames and for RK3588 M5+ (removes the all-DPB-slots barrier in pic_mgr)
-    if (!scs->static_config.sframe_dist && !scs->static_config.sframe_posi.sframe_posis && !rk_fast_m5) {
-        implicit_ref_level = scs->allintra ? svt_aom_get_implicit_ref_level_allintra(scs->static_config.enc_mode)
-            : scs->static_config.rtc       ? svt_aom_get_implicit_ref_level_rtc(scs->static_config.enc_mode)
-                                           : svt_aom_get_implicit_ref_level_default(scs->static_config.enc_mode);
+    if (!scs->static_config.sframe_dist && !scs->static_config.sframe_posi.sframe_posis && !rk_ra_fast) {
+        implicit_ref_level = scs->allintra ? svt_aom_get_implicit_ref_level_allintra(enc_mode)
+            : scs->static_config.rtc       ? svt_aom_get_implicit_ref_level_rtc(enc_mode)
+                                           : svt_aom_get_implicit_ref_level_default(enc_mode);
     }
     set_implicit_ref_ctrls(&scs->implicit_ref_ctrls, implicit_ref_level);
-    set_tip_ctrls(&scs->tip_ctrls, svt_aom_get_tip_level(rk_fast_m5 ? ENC_M7 : scs->static_config.enc_mode));
-    set_opfl_ctrls(&scs->opfl_ctrls,
-                   svt_aom_get_opfl_level(rk_fast_m5 ? ENC_M6 : scs->static_config.enc_mode,
-                                          scs->static_config.fast_decode,
-                                          scs->input_resolution));
-    set_refinemv_ctrls(&scs->refinemv_ctrls,
-                       rk_fast_m5 ? 2
-                                  : svt_aom_get_refinemv_level(
-                                        scs->static_config.enc_mode, scs->static_config.fast_decode, scs->input_resolution));
+    const uint8_t tip_level = rk_ra_fast ? (enc_mode <= ENC_M6 ? svt_aom_get_tip_level(ENC_M7) : 0)
+                                         : svt_aom_get_tip_level(enc_mode);
+    set_tip_ctrls(&scs->tip_ctrls, tip_level);
+    const uint8_t opfl_level = rk_ra_fast
+        ? (enc_mode <= ENC_M6 ? svt_aom_get_opfl_level(ENC_M6, scs->static_config.fast_decode, scs->input_resolution)
+                              : 0)
+        : svt_aom_get_opfl_level(enc_mode, scs->static_config.fast_decode, scs->input_resolution);
+    set_opfl_ctrls(&scs->opfl_ctrls, opfl_level);
+    const uint8_t refinemv_level = rk_ra_fast
+        ? (enc_mode <= ENC_M6 ? 2 : 0)
+        : svt_aom_get_refinemv_level(enc_mode, scs->static_config.fast_decode, scs->input_resolution);
+    set_refinemv_ctrls(&scs->refinemv_ctrls, refinemv_level);
     set_mvd_sign_derive_ctrls(&scs->mvd_sign_derive_ctrls,
                               svt_aom_get_mvd_sign_derive_level(scs->static_config.enc_mode));
     set_sdp_ctrls(&scs->sdp_ctrls, svt_aom_get_sdp_level(scs->static_config.enc_mode));
@@ -4096,9 +4106,9 @@ static void copy_api_from_app(SequenceControlSet* scs, SvtAv2EncConfiguration* c
         }
     }
 
-    else if (scs->static_config.enc_mode > ENC_M5) {
-        SVT_WARN("Preset M%d is mapped to M5.\n", scs->static_config.enc_mode);
-        scs->static_config.enc_mode = ENC_M5;
+    else if (scs->static_config.enc_mode > ENC_M12) {
+        SVT_WARN("Preset M%d is mapped to M12.\n", scs->static_config.enc_mode);
+        scs->static_config.enc_mode = ENC_M12;
     }
 
     ResolutionRange input_resolution;

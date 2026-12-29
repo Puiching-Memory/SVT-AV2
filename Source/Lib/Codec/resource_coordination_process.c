@@ -718,9 +718,9 @@ void av2_fill_sequence_header_defaults(SequenceHeader* p, SequenceControlSet* sc
     // TCQ: enable 8-state trellis coded quantization (SVT-AV2 always uses TCQ_8ST;
     // lossless is not implemented and per-frame adaptive TCQ is not ported).
     p->enable_tcq = TCQ_8ST;
-    // All-intra presets 8 and 9 turn RDOQ off on some pictures, and TCQ only runs with RDOQ: TCQ_8ST, which has no
-    // per-frame flag, would make the decoder dequantize those pictures with TCQ, so TCQ is off at these presets
-    if (scs->allintra && scs->static_config.enc_mode >= ENC_M8) {
+    // M8+ turns RDOQ/TCQ off on non-ref or all pictures, and TCQ only runs with RDOQ:
+    // TCQ_8ST has no per-frame flag, so TCQ must be disabled at the sequence header for M8+.
+    if (scs->static_config.enc_mode >= ENC_M8) {
         p->enable_tcq = TCQ_DISABLE;
     }
     // single_picture_header_flag would also force TCQ_8ST in AVM — not needed here.
