@@ -29,6 +29,7 @@ target_sources(
   PUBLIC blend_a64_mask_neon.c
   PUBLIC block_error_neon.c
   PUBLIC cdef_block_neon.c
+  PUBLIC cdef_filter_neon.S
   PUBLIC cfl_neon.c
   PUBLIC compound_convolve_neon.c
   PUBLIC compute_sad_neon.c
@@ -37,22 +38,31 @@ target_sources(
   PUBLIC dav1d_asm.S
   PUBLIC dav1d_util.S
   PUBLIC encodetxb_neon.c
+  PUBLIC fwd_txfm_neon.S
   PUBLIC gdf_block_neon.c
+  PUBLIC gdf_neon.S
   PUBLIC hadamard_path_neon.c
   PUBLIC highbd_convolve_neon.c
   PUBLIC highbd_intra_prediction_neon.c
   PUBLIC highbd_jnt_convolve_neon.c
+  PUBLIC highbd_mse_neon.S
   PUBLIC highbd_sse_neon.c
   PUBLIC highbd_subtract_block_neon.c
   PUBLIC highbd_variance_neon.c
   PUBLIC inter_prediction_neon.c
+  PUBLIC intra_dip_neon.S
   PUBLIC intra_prediction_neon.c
+  PUBLIC inv_txfm_lbd_neon.c
+  PUBLIC inv_txfm_lbd_neon.S
   PUBLIC itx.S
   PUBLIC mem_neon.c
   PUBLIC optflow_refine_neon.c
   PUBLIC pack_unpack_intrin_neon.c
   PUBLIC pic_analysis_neon.c
   PUBLIC picture_operators_intrinsic_neon.c
+  PUBLIC quantize_fp_neon.c
+  PUBLIC quantize_fp_neon.S
+  PUBLIC refinemv_neon.S
   PUBLIC sad_neon.c
   PUBLIC sad_x4d_neon.c
   PUBLIC sse_neon.c
@@ -61,7 +71,8 @@ target_sources(
   PUBLIC trellis_quant_neon.c
   PUBLIC variance_neon.c
   PUBLIC warp_plane_neon.c
-  PUBLIC wedge_utils_neon.c)
+  PUBLIC wedge_utils_neon.c
+  PUBLIC wienerns_neon.S)
 
 target_include_directories(
   ASM_NEON

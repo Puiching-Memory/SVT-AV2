@@ -187,6 +187,7 @@ RTCD_EXTERN void(*gdf_compensation_unit)(uint16_t *rec_pnt, const int rec_stride
 
 void gdf_rdo_error_unit_c(const uint16_t *rec_pnt, const int rec_stride, const uint16_t *org_pnt, const int org_stride, const int16_t *err_pnt, const int err_stride, const int err_shift, const int pxl_max, const int blk_height, const int blk_width, int64_t *rec_err, int64_t *flg_err);
 void gdf_rdo_error_unit_avx2(const uint16_t *rec_pnt, const int rec_stride, const uint16_t *org_pnt, const int org_stride, const int16_t *err_pnt, const int err_stride, const int err_shift, const int pxl_max, const int blk_height, const int blk_width, int64_t *rec_err, int64_t *flg_err);
+void gdf_rdo_error_unit_neon(const uint16_t *rec_pnt, const int rec_stride, const uint16_t *org_pnt, const int org_stride, const int16_t *err_pnt, const int err_stride, const int err_shift, const int pxl_max, const int blk_height, const int blk_width, int64_t *rec_err, int64_t *flg_err);
 RTCD_EXTERN void(*gdf_rdo_error_unit)(const uint16_t *rec_pnt, const int rec_stride, const uint16_t *org_pnt, const int org_stride, const int16_t *err_pnt, const int err_stride, const int err_shift, const int pxl_max, const int blk_height, const int blk_width, int64_t *rec_err, int64_t *flg_err);
 
 void av2_txb_init_levels_c(const tran_low_t *const coeff, const int width, const int height, uint8_t *const levels);
@@ -1565,12 +1566,15 @@ RTCD_EXTERN void(*av2_highbd_dr_prediction_z3_idif)(uint16_t *dst, ptrdiff_t str
 void av2_dr_prediction_z1_idif_c(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
 RTCD_EXTERN void(*av2_dr_prediction_z1_idif)(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
 void av2_dr_prediction_z1_idif_avx2(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
+void av2_dr_prediction_z1_idif_neon_dotprod(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
 void av2_dr_prediction_z2_idif_c(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
 RTCD_EXTERN void(*av2_dr_prediction_z2_idif)(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
 void av2_dr_prediction_z2_idif_avx2(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
+void av2_dr_prediction_z2_idif_neon_dotprod(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
 void av2_dr_prediction_z3_idif_c(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
 RTCD_EXTERN void(*av2_dr_prediction_z3_idif)(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
 void av2_dr_prediction_z3_idif_avx2(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
+void av2_dr_prediction_z3_idif_neon_dotprod(uint8_t *dst, ptrdiff_t stride, int bw, int bh, const uint8_t *above, const uint8_t *left, int dx, int dy, int mrl_index);
 void svt_aom_dc_predictor_4x4_c(uint8_t *dst, ptrdiff_t y_stride, const uint8_t *above, const uint8_t *left);
 RTCD_EXTERN void(*svt_aom_dc_predictor_4x4)(uint8_t *dst, ptrdiff_t y_stride, const uint8_t *above, const uint8_t *left);
 void svt_aom_dc_predictor_8x8_c(uint8_t *dst, ptrdiff_t y_stride, const uint8_t *above, const uint8_t *left);

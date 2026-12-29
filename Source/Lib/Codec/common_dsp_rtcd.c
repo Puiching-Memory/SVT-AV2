@@ -1511,14 +1511,14 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
     SET_ONLY_C(avm_highbd_sad12x20_ds, avm_highbd_sad12x20_ds_c);
     SET_ONLY_C(avm_highbd_sad20x20_ds, avm_highbd_sad20x20_ds_c);
     SET_ONLY_C(refinemv_highbd_pad_mc_border, refinemv_highbd_pad_mc_border_c);
-    SET_ONLY_C(refinemv_pad_mc_border_lbd, refinemv_pad_mc_border_lbd_c);
+    SET_NEON(refinemv_pad_mc_border_lbd, refinemv_pad_mc_border_lbd_c, refinemv_pad_mc_border_lbd_neon);
     SET_NEON(av2_bicubic_grad_interpolation_highbd, av2_bicubic_grad_interpolation_highbd_c, av2_bicubic_grad_interpolation_highbd_neon);
     SET_ONLY_C(av2_opfl_mv_refinement_nxn, av2_opfl_mv_refinement_nxn_c);
     SET_ONLY_C(av2_opfl_mv_refinement_8x8, av2_opfl_mv_refinement_8x8_c);
     SET_ONLY_C(av2_copy_pred_array_highbd, av2_copy_pred_array_highbd_c);
-    SET_ONLY_C(av2_copy_pred_array_lbd, av2_copy_pred_array_lbd_c);
-    SET_ONLY_C(avm_sad_ds_lbd, avm_sad_ds_lbd_c);
-    SET_ONLY_C(avm_refinemv_sad24_lbd, avm_refinemv_sad24_lbd_c);
+    SET_NEON(av2_copy_pred_array_lbd, av2_copy_pred_array_lbd_c, av2_copy_pred_array_lbd_neon);
+    SET_NEON(avm_sad_ds_lbd, avm_sad_ds_lbd_c, avm_sad_ds_lbd_neon);
+    SET_NEON(avm_refinemv_sad24_lbd, avm_refinemv_sad24_lbd_c, avm_refinemv_sad24_lbd_neon);
     SET_ONLY_C(avm_refinemv_sad24_highbd, avm_refinemv_sad24_highbd_c);
     SET_ONLY_C(avm_highbd_blend_a64_d16_mask, avm_highbd_blend_a64_d16_mask_c);
     SET_ONLY_C(avm_highbd_blend_a64_mask, avm_highbd_blend_a64_mask_c);
@@ -1529,7 +1529,7 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
     SET_ONLY_C(av2_convolve_symmetric_subtract_center_highbd, av2_convolve_symmetric_subtract_center_highbd_c);
     SET_NEON(av2_convolve_symmetric_blk8x8_highbd, av2_convolve_symmetric_blk8x8_highbd_c, av2_convolve_symmetric_highbd_neon);
     SET_ONLY_C(av2_convolve_mixedsymmetric_highbd, av2_convolve_mixedsymmetric_highbd_c);
-    SET_ONLY_C(av2_convolve_symmetric_dual_highbd, av2_convolve_symmetric_dual_highbd_c);
+    SET_NEON(av2_convolve_symmetric_dual_highbd, av2_convolve_symmetric_dual_highbd_c, av2_convolve_symmetric_dual_highbd_neon);
     SET_ONLY_C(av2_convolve_symmetric_dual_subtract_center_highbd, av2_convolve_symmetric_dual_subtract_center_highbd_c);
     SET_ONLY_C(fill_directional_feature_buffers_highbd, fill_directional_feature_buffers_highbd_c);
     SET_ONLY_C(av2_fill_directional_feature_accumulators, av2_fill_directional_feature_accumulators_c);
@@ -1594,9 +1594,15 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
     SET_ONLY_C(av2_highbd_dr_prediction_z1_idif, av2_highbd_dr_prediction_z1_idif_c);
     SET_ONLY_C(av2_highbd_dr_prediction_z2_idif, av2_highbd_dr_prediction_z2_idif_c);
     SET_ONLY_C(av2_highbd_dr_prediction_z3_idif, av2_highbd_dr_prediction_z3_idif_c);
+#if defined(SVT_AV2_DOTPROD_ASM)
+    SET_FUNCTIONS(av2_dr_prediction_z1_idif, av2_dr_prediction_z1_idif_c, 0, 0, av2_dr_prediction_z1_idif_neon_dotprod, 0, 0, 0);
+    SET_FUNCTIONS(av2_dr_prediction_z2_idif, av2_dr_prediction_z2_idif_c, 0, 0, av2_dr_prediction_z2_idif_neon_dotprod, 0, 0, 0);
+    SET_FUNCTIONS(av2_dr_prediction_z3_idif, av2_dr_prediction_z3_idif_c, 0, 0, av2_dr_prediction_z3_idif_neon_dotprod, 0, 0, 0);
+#else
     SET_ONLY_C(av2_dr_prediction_z1_idif, av2_dr_prediction_z1_idif_c);
     SET_ONLY_C(av2_dr_prediction_z2_idif, av2_dr_prediction_z2_idif_c);
     SET_ONLY_C(av2_dr_prediction_z3_idif, av2_dr_prediction_z3_idif_c);
+#endif
     SET_NEON(svt_aom_paeth_predictor_4x4, svt_aom_paeth_predictor_4x4_c, svt_aom_paeth_predictor_4x4_neon);
     SET_NEON(svt_aom_paeth_predictor_4x8, svt_aom_paeth_predictor_4x8_c, svt_aom_paeth_predictor_4x8_neon);
     SET_NEON(svt_aom_paeth_predictor_4x16, svt_aom_paeth_predictor_4x16_c, svt_aom_paeth_predictor_4x16_neon);
@@ -2309,7 +2315,7 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
     SET_ONLY_C(gdf_set_lap_and_cls_unit, gdf_set_lap_and_cls_unit_c);
     SET_NEON(gdf_inference_unit, gdf_inference_unit_c, gdf_inference_unit_neon);
     SET_ONLY_C(gdf_compensation_unit, gdf_compensation_unit_c);
-    SET_ONLY_C(gdf_rdo_error_unit, gdf_rdo_error_unit_c);
+    SET_NEON(gdf_rdo_error_unit, gdf_rdo_error_unit_c, gdf_rdo_error_unit_neon);
 
     SET_NEON(av2_txb_init_levels, av2_txb_init_levels_c, av2_txb_init_levels_neon);
     SET_NEON(av2_txb_init_levels_signs, av2_txb_init_levels_signs_c, av2_txb_init_levels_signs_neon);
@@ -2323,21 +2329,21 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
     SET_ONLY_C(av2_lossless_inv_idtx_add_lbd, av2_lossless_inv_idtx_add_lbd_c);
     SET_ONLY_C(inv_stxfm, inv_stxfm_c);
     SET_ONLY_C(inv_txfm, inv_txfm_c);
-    SET_ONLY_C(inv_txfm_lbd, inv_txfm_lbd_c);
-    SET_ONLY_C(av2_wienerns_stats_batch, av2_wienerns_stats_batch_c);
-    SET_ONLY_C(av2_wienerns_gather_features_1x16, av2_wienerns_gather_features_1x16_c);
-    SET_ONLY_C(avm_highbd_8_mse16x16, avm_highbd_8_mse16x16_c);
+    SET_NEON(inv_txfm_lbd, inv_txfm_lbd_c, inv_txfm_lbd_neon);
+    SET_NEON(av2_wienerns_stats_batch, av2_wienerns_stats_batch_c, av2_wienerns_stats_batch_neon);
+    SET_NEON(av2_wienerns_gather_features_1x16, av2_wienerns_gather_features_1x16_c, av2_wienerns_gather_features_1x16_neon);
+    SET_NEON(avm_highbd_8_mse16x16, avm_highbd_8_mse16x16_c, avm_highbd_8_mse16x16_neon);
     SET_ONLY_C(av2_tx_cache_hash, av2_tx_cache_hash_c);
 #if defined(SVT_AV2_TX_CRC32)
     SET_FUNCTION(av2_tx_cache_hash, av2_tx_cache_hash_crc32, SVT_CPU_FLAGS_ARM_CRC32);
 #endif
-    SET_ONLY_C(av2_fwd_cross_chroma_tx_block, av2_fwd_cross_chroma_tx_block_c);
-    SET_ONLY_C(av2_inv_cross_chroma_tx_block, av2_inv_cross_chroma_tx_block_c);
+    SET_NEON(av2_fwd_cross_chroma_tx_block, av2_fwd_cross_chroma_tx_block_c, av2_fwd_cross_chroma_tx_block_neon);
+    SET_NEON(av2_inv_cross_chroma_tx_block, av2_inv_cross_chroma_tx_block_c, av2_inv_cross_chroma_tx_block_neon);
     SET_ONLY_C(av2_highbd_block_error, av2_highbd_block_error_c);
-    SET_ONLY_C(av2_dip_matrix_multiplication, av2_dip_matrix_multiplication_c);
+    SET_NEON(av2_dip_matrix_multiplication, av2_dip_matrix_multiplication_c, av2_dip_matrix_multiplication_neon);
     SET_ONLY_C(resample_output, resample_output_c);
-    SET_ONLY_C(resample_output_lbd, resample_output_lbd_c);
-    SET_ONLY_C(avm_highbd_quantize_b, avm_highbd_quantize_b_c);
+    SET_NEON(resample_output_lbd, resample_output_lbd_c, resample_output_lbd_neon);
+    SET_NEON(avm_highbd_quantize_b, avm_highbd_quantize_b_c, avm_highbd_quantize_b_neon);
     SET_ONLY_C(avm_sum_squares_2d_i16, avm_sum_squares_2d_i16_c);
     SET_ONLY_C(avm_sum_squares_i32, avm_sum_squares_i32_c);
     SET_ONLY_C(avm_sum_sse_2d_i16, avm_sum_sse_2d_i16_c);

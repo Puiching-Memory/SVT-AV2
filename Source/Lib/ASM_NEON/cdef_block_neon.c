@@ -30,69 +30,77 @@ static inline int16x8_t constrain16x8(int16x8_t a, int16x8_t b, int threshold, i
     return vmaxq_s16(vnegq_s16(constrained), vminq_s16(diff, constrained));
 }
 
+extern void svt_cdef_filter_8xh_pri_sec_asm(uint16_t* dst, ptrdiff_t dstride_bytes, const uint16_t* in,
+                                            ptrdiff_t bstride_bytes, int height, const int32_t* cfg);
+extern void svt_cdef_filter_8xh_pri_asm(uint16_t* dst, ptrdiff_t dstride_bytes, const uint16_t* in,
+                                        ptrdiff_t bstride_bytes, int height, const int32_t* cfg);
+extern void svt_cdef_filter_4xh_pri_sec_asm(uint16_t* dst, ptrdiff_t dstride_bytes, const uint16_t* in,
+                                            ptrdiff_t bstride_bytes, int height, const int32_t* cfg);
+extern void svt_cdef_filter_4xh_pri_asm(uint16_t* dst, ptrdiff_t dstride_bytes, const uint16_t* in,
+                                        ptrdiff_t bstride_bytes, int height, const int32_t* cfg);
+
 void av2_cdef_filter_16_0_neon(uint16_t* const dst16, int dstride, const uint16_t* in, int pri_strength,
                                int sec_strength, int dir, int pri_damping, int sec_damping, int coeff_shift,
                                int block_width, int block_height) {
+    const int* pri_taps = av2_cdef_pri_taps[(pri_strength >> coeff_shift) & 1];
+    if (pri_strength) {
+        pri_damping = AVMMAX(0, pri_damping - get_msb(pri_strength));
+    }
+    if (sec_strength) {
+        sec_damping = AVMMAX(0, sec_damping - get_msb(sec_strength));
+    }
+    const int32_t cfg[12] = {
+        av2_cdef_directions[dir][0] * 2,
+        av2_cdef_directions[dir][1] * 2,
+        av2_cdef_directions[dir + 2][0] * 2,
+        av2_cdef_directions[dir + 2][1] * 2,
+        av2_cdef_directions[dir - 2][0] * 2,
+        av2_cdef_directions[dir - 2][1] * 2,
+        pri_strength,
+        -pri_damping,
+        sec_strength,
+        -sec_damping,
+        pri_taps[0],
+        pri_taps[1],
+    };
     if (block_width == 8) {
-        filter_block_8xh(dst16,
-                         dstride,
-                         in,
-                         pri_strength,
-                         sec_strength,
-                         dir,
-                         pri_damping,
-                         sec_damping,
-                         coeff_shift,
-                         block_height,
-                         /*enable_primary=*/1,
-                         /*enable_secondary=*/1);
-
+        svt_cdef_filter_8xh_pri_sec_asm(
+            dst16, (ptrdiff_t)dstride * 2, in, (ptrdiff_t)CDEF_BSTRIDE * 2, block_height, cfg);
     } else {
-        filter_block_4xh(dst16,
-                         dstride,
-                         in,
-                         pri_strength,
-                         sec_strength,
-                         dir,
-                         pri_damping,
-                         sec_damping,
-                         coeff_shift,
-                         block_height,
-                         /*enable_primary=*/1,
-                         /*enable_secondary=*/1);
+        svt_cdef_filter_4xh_pri_sec_asm(
+            dst16, (ptrdiff_t)dstride * 2, in, (ptrdiff_t)CDEF_BSTRIDE * 2, block_height, cfg);
     }
 }
 
 void av2_cdef_filter_16_1_neon(uint16_t* const dst16, int dstride, const uint16_t* in, int pri_strength,
                                int sec_strength, int dir, int pri_damping, int sec_damping, int coeff_shift,
                                int block_width, int block_height) {
+    (void)sec_strength;
+    (void)sec_damping;
+    const int* pri_taps = av2_cdef_pri_taps[(pri_strength >> coeff_shift) & 1];
+    if (pri_strength) {
+        pri_damping = AVMMAX(0, pri_damping - get_msb(pri_strength));
+    }
+    const int32_t cfg[12] = {
+        av2_cdef_directions[dir][0] * 2,
+        av2_cdef_directions[dir][1] * 2,
+        0,
+        0,
+        0,
+        0,
+        pri_strength,
+        -pri_damping,
+        0,
+        0,
+        pri_taps[0],
+        pri_taps[1],
+    };
     if (block_width == 8) {
-        filter_block_8xh(dst16,
-                         dstride,
-                         in,
-                         pri_strength,
-                         sec_strength,
-                         dir,
-                         pri_damping,
-                         sec_damping,
-                         coeff_shift,
-                         block_height,
-                         /*enable_primary=*/1,
-                         /*enable_secondary=*/0);
-
+        svt_cdef_filter_8xh_pri_asm(
+            dst16, (ptrdiff_t)dstride * 2, in, (ptrdiff_t)CDEF_BSTRIDE * 2, block_height, cfg);
     } else {
-        filter_block_4xh(dst16,
-                         dstride,
-                         in,
-                         pri_strength,
-                         sec_strength,
-                         dir,
-                         pri_damping,
-                         sec_damping,
-                         coeff_shift,
-                         block_height,
-                         /*enable_primary=*/1,
-                         /*enable_secondary=*/0);
+        svt_cdef_filter_4xh_pri_asm(
+            dst16, (ptrdiff_t)dstride * 2, in, (ptrdiff_t)CDEF_BSTRIDE * 2, block_height, cfg);
     }
 }
 

@@ -753,32 +753,11 @@ static AOM_FORCE_INLINE void dct2_size32_even_core(const int32x4_t a[16], const 
     }
 }
 
+extern void svt_fwd_txfm_dct2_size32_col_asm(const int16_t* src, int32_t* dst, int shift, int line, int stride);
+extern void svt_fwd_txfm_dct2_size32_row_asm(const int32_t* src, int32_t* dst, int shift, int line, int scale);
+
 static NOINLINE void fwd_txfm_dct2_size32_row_neon(const int* src, int* dst, int shift, int line, int scale) {
-    const int* tx_mat = tx_kernel_dct2_size32[FWD_TXFM][0];
-
-    do {
-        int32x4_t a[16], odd[16];
-        zero_s32_4x16(odd);
-
-        for (int i = 0; i < 16; i += 4) {
-            int32x4_t s[8], b[4];
-            load_s32_4x4(src + i, 32, &s[0], &s[1], &s[2], &s[3]);
-            load_s32_4x4(src + 32 - 4 - i, 32, &s[4], &s[5], &s[6], &s[7]);
-            transpose_elems_inplace_s32_4x4(&s[0], &s[1], &s[2], &s[3]);
-            transpose_elems_inplace_s32_4x4(&s[4], &s[5], &s[6], &s[7]);
-
-            butterfly8_s32(s, a + i, b);
-
-            // Accumulate what is available into odd results.
-            dct2_size32_odd_core(b, odd, i, tx_mat);
-        }
-
-        dct2_size32_even_core(a, odd, dst, shift, scale, true, 32, tx_mat);
-
-        src += 4 * 32;
-        dst += 4 * 32;
-        line -= 4;
-    } while (line != 0);
+    svt_fwd_txfm_dct2_size32_row_asm(src, dst, shift, line, scale);
 }
 
 static AOM_FORCE_INLINE void fwd_txfm_matmul_size4_row_neon(const int* src, int* dst, int shift, int line,
@@ -1057,34 +1036,7 @@ static AOM_FORCE_INLINE void fwd_txfm_dct2_size16_col_neon(const int16_t* src, i
 }
 
 static NOINLINE void fwd_txfm_dct2_size32_col_neon(const int16_t* src, int* dst, int shift, int line, int stride) {
-    const int* tx_mat = tx_kernel_dct2_size32[FWD_TXFM][0];
-
-    int nz = line;
-    do {
-        int32x4_t a[16], odd[16];
-        zero_s32_4x16(odd);
-
-        int i = 0;
-        do {
-            int16x4_t s[8];
-            load_s16_4x4(src + i * stride, stride, &s[0], &s[1], &s[2], &s[3]);
-            load_s16_4x4(src + (32 - 4 - i) * stride, stride, &s[4], &s[5], &s[6], &s[7]);
-
-            int32x4_t b[4];
-            butterfly8_s16(s, a + i, b);
-
-            // Accumulate what is available into odd results.
-            dct2_size32_odd_core(b, odd, i, tx_mat);
-
-            i += 4;
-        } while (i != 16);
-
-        dct2_size32_even_core(a, odd, dst, shift, 0, false, line, tx_mat);
-
-        src += 4;
-        dst += 4;
-        nz -= 4;
-    } while (nz != 0);
+    svt_fwd_txfm_dct2_size32_col_asm(src, dst, shift, line, stride);
 }
 
 static AOM_FORCE_INLINE void fwd_txfm_matmul_size4_col_neon(const int16_t* src, int* dst, int shift, int line,

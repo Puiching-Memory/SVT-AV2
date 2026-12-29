@@ -121,3 +121,67 @@ void gdf_inference_unit_neon(int i_min, int i_max, int j_min, int j_max, int qp_
         err += err_stride;
     }
 }
+
+extern void svt_gdf_rdo_error_unit_8x_asm(const uint16_t* rec_pnt, ptrdiff_t rec_stride_b, const uint16_t* org_pnt,
+                                          ptrdiff_t org_stride_b, const int16_t* err_pnt, ptrdiff_t err_stride_b,
+                                          const int32_t* cfg, int64_t* out_err);
+
+void gdf_rdo_error_unit_neon(const uint16_t* rec_pnt, const int rec_stride, const uint16_t* org_pnt,
+                             const int org_stride, const int16_t* err_pnt, const int err_stride, const int err_shift,
+                             const int pxl_max, const int blk_height, const int blk_width, int64_t* rec_err,
+                             int64_t* flg_err) {
+    if (blk_height <= 0 || blk_width <= 0) {
+        return;
+    }
+    const int err_shift_half = err_shift > 0 ? 1 << (err_shift - 1) : 0;
+    const int j_neon         = blk_width & ~7;
+
+    if (j_neon > 0 && GDF_RDO_SCALE_NUM == 4 && err_shift >= 0 && err_shift < 31) {
+        const int32_t cfg[5]     = {err_shift_half, -err_shift, pxl_max, blk_height, j_neon};
+        int64_t       out_err[5] = {0, 0, 0, 0, 0};
+        svt_gdf_rdo_error_unit_8x_asm(rec_pnt,
+                                      (ptrdiff_t)rec_stride * (ptrdiff_t)sizeof(uint16_t),
+                                      org_pnt,
+                                      (ptrdiff_t)org_stride * (ptrdiff_t)sizeof(uint16_t),
+                                      err_pnt,
+                                      (ptrdiff_t)err_stride * (ptrdiff_t)sizeof(int16_t),
+                                      cfg,
+                                      out_err);
+        if (rec_err) {
+            *rec_err += out_err[0];
+        }
+        for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
+            flg_err[s] += out_err[s + 1];
+        }
+        if (j_neon == blk_width) {
+            return;
+        }
+        // Handle remaining tail columns (< 8) identically to C reference
+        gdf_rdo_error_unit_c(rec_pnt + j_neon,
+                             rec_stride,
+                             org_pnt + j_neon,
+                             org_stride,
+                             err_pnt + j_neon,
+                             err_stride,
+                             err_shift,
+                             pxl_max,
+                             blk_height,
+                             blk_width - j_neon,
+                             rec_err,
+                             flg_err);
+        return;
+    }
+
+    gdf_rdo_error_unit_c(rec_pnt,
+                         rec_stride,
+                         org_pnt,
+                         org_stride,
+                         err_pnt,
+                         err_stride,
+                         err_shift,
+                         pxl_max,
+                         blk_height,
+                         blk_width,
+                         rec_err,
+                         flg_err);
+}

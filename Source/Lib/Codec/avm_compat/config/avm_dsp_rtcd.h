@@ -38,6 +38,8 @@ void avm_highbd_blend_a64_mask_c(uint16_t* dst, uint32_t dst_stride, const uint1
 
 uint32_t avm_highbd_8_mse16x16_c(const uint16_t* src, int src_stride, const uint16_t* ref, int ref_stride,
                                  uint32_t* sse);
+uint32_t avm_highbd_8_mse16x16_neon(const uint16_t* src, int src_stride, const uint16_t* ref, int ref_stride,
+                                    uint32_t* sse);
 
 uint64_t avm_sum_squares_2d_i16_c(const int16_t* src, int src_stride, int width, int height);
 

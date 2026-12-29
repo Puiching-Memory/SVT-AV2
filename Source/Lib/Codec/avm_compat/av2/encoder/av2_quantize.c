@@ -125,12 +125,43 @@ static void highbd_quantize_fp_helper_c(const tran_low_t* coeff_ptr, intptr_t co
     *eob_ptr = eob + 1;
 }
 
+#if HAVE_NEON
+extern void svt_highbd_quantize_fp_qm_asm(const tran_low_t* coeff_ptr, tran_low_t* qcoeff_ptr, tran_low_t* dqcoeff_ptr,
+                                          const int16_t* iscan, const qm_val_t* qm_ptr, const qm_val_t* iqm_ptr,
+                                          uint16_t* eob_ptr, const int64_t* meta);
+#endif
+
 void av2_highbd_quantize_fp_facade(const tran_low_t* coeff_ptr, intptr_t n_coeffs, const MACROBLOCK_PLANE* p,
                                    tran_low_t* qcoeff_ptr, tran_low_t* dqcoeff_ptr, uint16_t* eob_ptr,
                                    const SCAN_ORDER* sc, const QUANT_PARAM* qparam, const int use_tcq_deadzone_boost) {
     const qm_val_t* qm_ptr  = qparam->qmatrix;
     const qm_val_t* iqm_ptr = qparam->iqmatrix;
     if (qm_ptr != NULL && iqm_ptr != NULL) {
+#if HAVE_NEON
+        if (n_coeffs >= 4 && (n_coeffs & 3) == 0 && qparam->log_scale >= 0 && qparam->log_scale <= 2) {
+            const int     log_scale         = qparam->log_scale;
+            const int     abs_coeff_scale   = (use_tcq_deadzone_boost == 1) ? 9 : 1;
+            const int     dequant_ptr_scale = (use_tcq_deadzone_boost == 1) ? 10 : 1;
+            const int     dz_shift          = AVM_QM_BITS - (1 + log_scale);
+            const int64_t meta[12]          = {
+                (int64_t)n_coeffs,
+                (int64_t)ROUND_POWER_OF_TWO(p->round_fp_QTX[0], log_scale),
+                (int64_t)ROUND_POWER_OF_TWO(p->round_fp_QTX[1], log_scale),
+                (int64_t)p->quant_fp_QTX[0],
+                (int64_t)p->quant_fp_QTX[1],
+                (int64_t)p->dequant_QTX[0],
+                (int64_t)p->dequant_QTX[1],
+                (int64_t)dequant_ptr_scale * ((int64_t)p->dequant_QTX[0] << dz_shift),
+                (int64_t)dequant_ptr_scale * ((int64_t)p->dequant_QTX[1] << dz_shift),
+                (int64_t)(abs_coeff_scale << QUANT_TABLE_BITS),
+                (int64_t)-(16 - log_scale + QUANT_FP_BITS + AVM_QM_BITS),
+                (int64_t)-log_scale,
+            };
+            svt_highbd_quantize_fp_qm_asm(
+                coeff_ptr, qcoeff_ptr, dqcoeff_ptr, sc->iscan, qm_ptr, iqm_ptr, eob_ptr, meta);
+            return;
+        }
+#endif
         highbd_quantize_fp_helper_c(coeff_ptr,
                                     n_coeffs,
                                     p->zbin_QTX,

@@ -43,7 +43,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang
     test_big_endian(SVT_AV2_BIG_ENDIAN)
     option(SVT_AV2_DOTPROD_ASM "Use hand-written AArch64 motion search and interpolation" ON)
     if(SVT_AV2_DOTPROD_ASM AND NOT SVT_AV2_BIG_ENDIAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-        target_sources(ASM_NEON_DOTPROD PRIVATE search_dotprod.S interp_dotprod.S warp_dotprod.S)
+        target_sources(ASM_NEON_DOTPROD PRIVATE search_dotprod.S interp_dotprod.S warp_dotprod.S dr_idif_dotprod.S convolve2d_dotprod.S)
         target_compile_definitions(ASM_NEON_DOTPROD PRIVATE SVT_AV2_DOTPROD_ASM=1)
         target_compile_definitions(CODEC PRIVATE SVT_AV2_DOTPROD_ASM=1)
         target_compile_definitions(ASM_NEON PRIVATE SVT_AV2_DOTPROD_ASM=1)

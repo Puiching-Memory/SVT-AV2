@@ -560,6 +560,17 @@ static inline void jnt_convolve_2d_horiz_neon_dotprod(const uint8_t* src, int sr
     }
 }
 
+#if defined(SVT_AV2_DOTPROD_ASM)
+extern void svt_jnt_convolve_2d_6tap_dotprod_asm(const uint8_t* src, int src_stride, uint16_t* conv_dst,
+                                                 int conv_stride, uint8_t* dst8, int dst8_stride, int w, int h,
+                                                 const int16_t* x_filter, const int16_t* y_filter,
+                                                 const uint8_t* perm_tbl, int mode, uint32_t fwd_bck_packed);
+extern void svt_jnt_convolve_2d_8tap_dotprod_asm(const uint8_t* src, int src_stride, uint16_t* conv_dst,
+                                                 int conv_stride, uint8_t* dst8, int dst8_stride, int w, int h,
+                                                 const int16_t* x_filter, const int16_t* y_filter,
+                                                 const uint8_t* perm_tbl, int mode, uint32_t fwd_bck_packed);
+#endif
+
 void svt_av2_jnt_convolve_2d_neon_dotprod(const uint8_t* src, int src_stride, uint8_t* dst8, int dst8_stride, int w,
                                           int h, const SV1_InterpFilterParams* filter_params_x,
                                           const SV1_InterpFilterParams* filter_params_y, const int subpel_x_qn,
@@ -582,18 +593,57 @@ void svt_av2_jnt_convolve_2d_neon_dotprod(const uint8_t* src, int src_stride, ui
         return;
     }
 
-    DECLARE_ALIGNED(16, int16_t, im_block[(MAX_SB_SIZE + SUBPEL_TAPS - 1) * MAX_SB_SIZE]);
-
     const int y_filter_taps  = get_filter_tap(filter_params_y, subpel_y_qn);
     const int clamped_y_taps = y_filter_taps < 6 ? 6 : y_filter_taps;
 
     const int      im_h         = h + clamped_y_taps - 1;
-    const int      im_stride    = MAX_SB_SIZE;
+    const int      im_stride    = w;
     const int      vert_offset  = clamped_y_taps / 2 - 1;
     const int      horiz_offset = filter_params_x->taps / 2 - 1;
     const uint8_t* src_ptr      = src - vert_offset * src_stride - horiz_offset;
     const int16_t* x_filter_ptr = av1_get_interp_filter_subpel_kernel(*filter_params_x, subpel_x_qn & SUBPEL_MASK);
     const int16_t* y_filter_ptr = av1_get_interp_filter_subpel_kernel(*filter_params_y, subpel_y_qn & SUBPEL_MASK);
+
+#if defined(SVT_AV2_DOTPROD_ASM)
+    if (w >= 8 && (w & 7) == 0 && (h & 3) == 0) {
+        const int      mode           = conv_params->do_average ? (conv_params->use_jnt_comp_avg ? 2 : 1) : 0;
+        const uint32_t fwd_bck_packed = ((uint32_t)(uint16_t)conv_params->fwd_offset) |
+            (((uint32_t)(uint16_t)conv_params->bck_offset) << 16);
+        if (clamped_y_taps == 6) {
+            svt_jnt_convolve_2d_6tap_dotprod_asm(src_ptr,
+                                                 src_stride,
+                                                 conv_params->dst,
+                                                 conv_params->dst_stride,
+                                                 dst8,
+                                                 dst8_stride,
+                                                 w,
+                                                 h,
+                                                 x_filter_ptr,
+                                                 y_filter_ptr,
+                                                 svt_kDotProdPermuteTbl,
+                                                 mode,
+                                                 fwd_bck_packed);
+            return;
+        } else {
+            svt_jnt_convolve_2d_8tap_dotprod_asm(src_ptr,
+                                                 src_stride,
+                                                 conv_params->dst,
+                                                 conv_params->dst_stride,
+                                                 dst8,
+                                                 dst8_stride,
+                                                 w,
+                                                 h,
+                                                 x_filter_ptr,
+                                                 y_filter_ptr,
+                                                 svt_kDotProdPermuteTbl,
+                                                 mode,
+                                                 fwd_bck_packed);
+            return;
+        }
+    }
+#endif
+
+    DECLARE_ALIGNED(16, int16_t, im_block[(MAX_SB_SIZE + SUBPEL_TAPS - 1) * MAX_SB_SIZE]);
 
     const int16x8_t y_filter = vld1q_s16(y_filter_ptr);
 

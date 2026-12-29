@@ -624,6 +624,15 @@ static inline void convolve_2d_sr_4tap_neon_dotprod(const uint8_t* src, int src_
     }
 }
 
+#if defined(SVT_AV2_DOTPROD_ASM)
+extern void svt_convolve_2d_sr_6tap_dotprod_asm(const uint8_t* src, int src_stride, uint8_t* dst, int dst_stride, int w,
+                                                int h, const int16_t* x_filter, const int16_t* y_filter,
+                                                const uint8_t* perm_tbl);
+extern void svt_convolve_2d_sr_8tap_dotprod_asm(const uint8_t* src, int src_stride, uint8_t* dst, int dst_stride, int w,
+                                                int h, const int16_t* x_filter, const int16_t* y_filter,
+                                                const uint8_t* perm_tbl);
+#endif
+
 void svt_av2_convolve_2d_sr_neon_dotprod(const uint8_t* src, int src_stride, uint8_t* dst, int dst_stride, int w, int h,
                                          const SV1_InterpFilterParams* filter_params_x,
                                          const SV1_InterpFilterParams* filter_params_y, const int subpel_x_qn,
@@ -647,7 +656,7 @@ void svt_av2_convolve_2d_sr_neon_dotprod(const uint8_t* src, int src_stride, uin
     const int      x_filter_taps  = get_filter_tap(filter_params_x, subpel_x_qn);
     const int      clamped_y_taps = y_filter_taps < 4 ? 4 : y_filter_taps;
     const int      im_h           = h + clamped_y_taps - 1;
-    const int      im_stride      = MAX_SB_SIZE;
+    const int      im_stride      = w;
     const int      vert_offset    = clamped_y_taps / 2 - 1;
     const int      horiz_offset   = filter_params_x->taps / 2 - 1;
     const uint8_t* src_ptr        = src - vert_offset * src_stride - horiz_offset;
@@ -661,9 +670,24 @@ void svt_av2_convolve_2d_sr_neon_dotprod(const uint8_t* src, int src_stride, uin
     }
 
     if (x_filter_taps >= 6 && y_filter_taps == 6) {
+#if defined(SVT_AV2_DOTPROD_ASM)
+        if (w >= 8 && (w & 7) == 0 && (h & 3) == 0) {
+            svt_convolve_2d_sr_6tap_dotprod_asm(
+                src_ptr, src_stride, dst, dst_stride, w, h, x_filter_ptr, y_filter_ptr, svt_kDotProdPermuteTbl);
+            return;
+        }
+#endif
         convolve_2d_sr_6tap_neon_dotprod(src_ptr, src_stride, dst, dst_stride, w, h, x_filter_ptr, y_filter_ptr);
         return;
     }
+
+#if defined(SVT_AV2_DOTPROD_ASM)
+    if (x_filter_taps >= 6 && clamped_y_taps == 8 && w >= 8 && (w & 7) == 0 && (h & 3) == 0) {
+        svt_convolve_2d_sr_8tap_dotprod_asm(
+            src_ptr, src_stride, dst, dst_stride, w, h, x_filter_ptr, y_filter_ptr, svt_kDotProdPermuteTbl);
+        return;
+    }
+#endif
 
     if (x_filter_taps <= 4 && y_filter_taps <= 4) {
         convolve_2d_sr_4tap_neon_dotprod(src_ptr + 2, src_stride, dst, dst_stride, w, h, x_filter_ptr, y_filter_ptr);

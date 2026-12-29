@@ -35,17 +35,21 @@ RTCD_EXTERN uint32_t (*avm_highbd_8_mse16x16)(const uint16_t* src, int src_strid
 void av2_wienerns_stats_batch_c(int64_t* A, const int16_t* feat, int feat_stride, int n, int dim);
 void av2_wienerns_stats_batch_sse4_1(int64_t* A, const int16_t* feat, int feat_stride, int n, int dim);
 void av2_wienerns_stats_batch_avx2(int64_t* A, const int16_t* feat, int feat_stride, int n, int dim);
+void av2_wienerns_stats_batch_neon(int64_t* A, const int16_t* feat, int feat_stride, int n, int dim);
 RTCD_EXTERN void (*av2_wienerns_stats_batch)(int64_t* A, const int16_t* feat, int feat_stride, int n, int dim);
 
 void av2_wienerns_gather_features_1x16_c(int16_t* feat, int feat_stride, const uint16_t* dgd, const uint16_t* luma,
                                          const struct WienernsGatherTaps* taps);
 void av2_wienerns_gather_features_1x16_avx2(int16_t* feat, int feat_stride, const uint16_t* dgd, const uint16_t* luma,
                                             const struct WienernsGatherTaps* taps);
+void av2_wienerns_gather_features_1x16_neon(int16_t* feat, int feat_stride, const uint16_t* dgd, const uint16_t* luma,
+                                            const struct WienernsGatherTaps* taps);
 RTCD_EXTERN void (*av2_wienerns_gather_features_1x16)(int16_t* feat, int feat_stride, const uint16_t* dgd,
                                                       const uint16_t* luma, const struct WienernsGatherTaps* taps);
 
 // Data-driven intra prediction (DIP)
 void av2_dip_matrix_multiplication_c(const uint16_t* A, const uint16_t* B, uint16_t* C, int bd);
+void av2_dip_matrix_multiplication_neon(const uint16_t* A, const uint16_t* B, uint16_t* C, int bd);
 void av2_dip_matrix_multiplication_avx2(const uint16_t* A, const uint16_t* B, uint16_t* C, int bd);
 void av2_dip_matrix_multiplication_avx512(const uint16_t* A, const uint16_t* B, uint16_t* C, int bd);
 RTCD_EXTERN void (*av2_dip_matrix_multiplication)(const uint16_t* A, const uint16_t* B, uint16_t* C, int bd);
@@ -62,6 +66,8 @@ void resample_output_lbd_c(uint8_t* dst, int dst_stride, const uint8_t* above_ro
                            uint16_t* ml_output, int bw_log2, int bh_log2, int transpose);
 void resample_output_lbd_avx2(uint8_t* dst, int dst_stride, const uint8_t* above_row, const uint8_t* left_col,
                               uint16_t* ml_output, int bw_log2, int bh_log2, int transpose);
+void resample_output_lbd_neon(uint8_t* dst, int dst_stride, const uint8_t* above_row, const uint8_t* left_col,
+                              uint16_t* ml_output, int bw_log2, int bh_log2, int transpose);
 RTCD_EXTERN void (*resample_output_lbd)(uint8_t* dst, int dst_stride, const uint8_t* above_row, const uint8_t* left_col,
                                         uint16_t* ml_output, int bw_log2, int bh_log2, int transpose);
 
@@ -72,6 +78,8 @@ void av2_build_compound_diffwtd_mask_highbd_c(uint8_t* mask, DIFFWTD_MASK_TYPE m
 
 void av2_fwd_cross_chroma_tx_block_c(tran_low_t* coeff_c1, tran_low_t* coeff_c2, TX_SIZE tx_size, CctxType cctx_type,
                                      int bd);
+void av2_fwd_cross_chroma_tx_block_neon(tran_low_t* coeff_c1, tran_low_t* coeff_c2, TX_SIZE tx_size, CctxType cctx_type,
+                                        int bd);
 void av2_fwd_cross_chroma_tx_block_avx2(tran_low_t* coeff_c1, tran_low_t* coeff_c2, TX_SIZE tx_size, CctxType cctx_type,
                                         int bd);
 RTCD_EXTERN void (*av2_fwd_cross_chroma_tx_block)(tran_low_t* coeff_c1, tran_low_t* coeff_c2, TX_SIZE tx_size,
@@ -79,6 +87,8 @@ RTCD_EXTERN void (*av2_fwd_cross_chroma_tx_block)(tran_low_t* coeff_c1, tran_low
 
 void av2_inv_cross_chroma_tx_block_c(tran_low_t* dqcoeff_c1, tran_low_t* dqcoeff_c2, TX_SIZE tx_size,
                                      CctxType cctx_type, const int bd);
+void av2_inv_cross_chroma_tx_block_neon(tran_low_t* dqcoeff_c1, tran_low_t* dqcoeff_c2, TX_SIZE tx_size,
+                                        CctxType cctx_type, const int bd);
 void av2_inv_cross_chroma_tx_block_avx2(tran_low_t* dqcoeff_c1, tran_low_t* dqcoeff_c2, TX_SIZE tx_size,
                                         CctxType cctx_type, const int bd);
 RTCD_EXTERN void (*av2_inv_cross_chroma_tx_block)(tran_low_t* dqcoeff_c1, tran_low_t* dqcoeff_c2, TX_SIZE tx_size,
@@ -601,11 +611,14 @@ RTCD_EXTERN unsigned int (*avm_highbd_sad20x20_ds)(const uint16_t* src_ptr, int 
 // 8-bit version of the avm_highbd_sad<W>x<H>_ds() kernels (the refinemv search SAD, every other row)
 unsigned int avm_sad_ds_lbd_c(const uint8_t* a, int a_stride, const uint8_t* b, int b_stride, int width, int height);
 unsigned int avm_sad_ds_lbd_avx2(const uint8_t* a, int a_stride, const uint8_t* b, int b_stride, int width, int height);
+unsigned int avm_sad_ds_lbd_neon(const uint8_t* a, int a_stride, const uint8_t* b, int b_stride, int width, int height);
 RTCD_EXTERN unsigned int (*avm_sad_ds_lbd)(const uint8_t* a, int a_stride, const uint8_t* b, int b_stride, int width,
                                            int height);
 void avm_refinemv_sad24_lbd_c(const uint8_t* ref0, const uint8_t* ref1, int stride, int width, int height,
                               uint32_t* sad);
 void avm_refinemv_sad24_lbd_avx2(const uint8_t* ref0, const uint8_t* ref1, int stride, int width, int height,
+                                 uint32_t* sad);
+void avm_refinemv_sad24_lbd_neon(const uint8_t* ref0, const uint8_t* ref1, int stride, int width, int height,
                                  uint32_t* sad);
 RTCD_EXTERN void (*avm_refinemv_sad24_lbd)(const uint8_t* ref0, const uint8_t* ref1, int stride, int width, int height,
                                            uint32_t* sad);
@@ -642,6 +655,11 @@ void avm_highbd_quantize_b_avx2(int use_tcq_deadzone_boost, const tran_low_t* co
                                 const int32_t* quant_shift_ptr, tran_low_t* qcoeff_ptr, tran_low_t* dqcoeff_ptr,
                                 const int32_t* dequant_ptr, uint16_t* eob_ptr, const int16_t* scan,
                                 const int16_t* iscan, const int log_scale);
+void avm_highbd_quantize_b_neon(int use_tcq_deadzone_boost, const tran_low_t* coeff_ptr, intptr_t n_coeffs,
+                                const int32_t* zbin_ptr, const int32_t* round_ptr, const int32_t* quant_ptr,
+                                const int32_t* quant_shift_ptr, tran_low_t* qcoeff_ptr, tran_low_t* dqcoeff_ptr,
+                                const int32_t* dequant_ptr, uint16_t* eob_ptr, const int16_t* scan,
+                                const int16_t* iscan, const int log_scale);
 RTCD_EXTERN void (*avm_highbd_quantize_b)(int use_tcq_deadzone_boost, const tran_low_t* coeff_ptr, intptr_t n_coeffs,
                                           const int32_t* zbin_ptr, const int32_t* round_ptr, const int32_t* quant_ptr,
                                           const int32_t* quant_shift_ptr, tran_low_t* qcoeff_ptr,
@@ -658,6 +676,8 @@ RTCD_EXTERN void (*refinemv_highbd_pad_mc_border)(const uint16_t* src, int src_s
 void refinemv_pad_mc_border_lbd_c(const uint8_t* src, int src_stride, uint8_t* dst, int dst_stride, int x0, int y0,
                                   int b_w, int b_h, const ReferenceArea* ref_area);
 void refinemv_pad_mc_border_lbd_avx2(const uint8_t* src, int src_stride, uint8_t* dst, int dst_stride, int x0, int y0,
+                                     int b_w, int b_h, const ReferenceArea* ref_area);
+void refinemv_pad_mc_border_lbd_neon(const uint8_t* src, int src_stride, uint8_t* dst, int dst_stride, int x0, int y0,
                                      int b_w, int b_h, const ReferenceArea* ref_area);
 RTCD_EXTERN void (*refinemv_pad_mc_border_lbd)(const uint8_t* src, int src_stride, uint8_t* dst, int dst_stride, int x0,
                                                int y0, int b_w, int b_h, const ReferenceArea* ref_area);
@@ -721,6 +741,8 @@ RTCD_EXTERN void (*av2_copy_pred_array_highbd)(const uint16_t* src1, const uint1
 void av2_copy_pred_array_lbd_c(const uint8_t* src1, const uint8_t* src2, int src_stride, int16_t* dst1, int16_t* dst2,
                                int bw, int bh, int d0, int d1, int centered);
 void av2_copy_pred_array_lbd_avx2(const uint8_t* src1, const uint8_t* src2, int src_stride, int16_t* dst1,
+                                  int16_t* dst2, int bw, int bh, int d0, int d1, int centered);
+void av2_copy_pred_array_lbd_neon(const uint8_t* src1, const uint8_t* src2, int src_stride, int16_t* dst1,
                                   int16_t* dst2, int bw, int bh, int d0, int d1, int centered);
 RTCD_EXTERN void (*av2_copy_pred_array_lbd)(const uint8_t* src1, const uint8_t* src2, int src_stride, int16_t* dst1,
                                             int16_t* dst2, int bw, int bh, int d0, int d1, int centered);
@@ -946,6 +968,7 @@ RTCD_EXTERN void (*inv_txfm)(const tran_low_t* input, uint16_t* dest, int stride
 
 void inv_txfm_lbd_c(const tran_low_t* input, uint8_t* dest, int stride, const TxfmParam* txfm_param);
 void inv_txfm_lbd_avx2(const tran_low_t* input, uint8_t* dest, int stride, const TxfmParam* txfm_param);
+void inv_txfm_lbd_neon(const tran_low_t* input, uint8_t* dest, int stride, const TxfmParam* txfm_param);
 RTCD_EXTERN void (*inv_txfm_lbd)(const tran_low_t* input, uint8_t* dest, int stride, const TxfmParam* txfm_param);
 
 void av2_convolve_symmetric_highbd_c(const uint16_t* dgd, int stride, const NonsepFilterConfig* filter_config,
@@ -1011,6 +1034,11 @@ void av2_convolve_symmetric_dual_highbd_c(const uint16_t* dgd, int dgd_stride, c
                                           int block_row_begin, int block_row_end, int block_col_begin,
                                           int block_col_end);
 void av2_convolve_symmetric_dual_highbd_avx2(const uint16_t* dgd, int dgd_stride, const uint16_t* dgd_dual,
+                                             int dgd_dual_stride, const NonsepFilterConfig* filter_config,
+                                             const int16_t* filter, uint16_t* dst, int dst_stride, int bit_depth,
+                                             int block_row_begin, int block_row_end, int block_col_begin,
+                                             int block_col_end);
+void av2_convolve_symmetric_dual_highbd_neon(const uint16_t* dgd, int dgd_stride, const uint16_t* dgd_dual,
                                              int dgd_dual_stride, const NonsepFilterConfig* filter_config,
                                              const int16_t* filter, uint16_t* dst, int dst_stride, int bit_depth,
                                              int block_row_begin, int block_row_end, int block_col_begin,
