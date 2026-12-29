@@ -120,7 +120,8 @@ with `-DSVT_AV2_DOTPROD_ASM=OFF -DENABLE_ARM_CRC32=OFF`.
 
 1. **Compiler & ABI tuning** (`CMakeLists.txt`):
    - Enables `-march=armv8.2-a+dotprod+crc+rcpc+fp16 -mtune=cortex-a76` (LSE
-     atomics) and disables stack-protector overhead on AArch64 builds.
+     atomics) and explicitly passes `-fno-stack-protector` by default
+     (overriding Ubuntu GCC's built-in `-fstack-protector-strong`).
    - Guards GCC's `-fprofile-partial-training` flag to GCC ≥ 10 so
      `-DSVT_AV2_PGO=ON` works natively on RK3588's GCC 9.4.0.
    - Restores clean `SvtAv2EncConfiguration` padding (`uint8_t padding[128]`)
