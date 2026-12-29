@@ -168,6 +168,20 @@ with `-DSVT_AV2_DOTPROD_ASM=OFF -DENABLE_ARM_CRC32=OFF`.
        scratch copies (eliminating 10 `memcpy`s on skipped chroma blocks and 8
        `memcpy`s on `CCTX_NONE` winners) and drops dead double-write `memset`/init
        loops in `md_encode_block` (`mode_decision.c`).
+   - **Giant stack-frame & L1I bloat cleanup** (`convolve_neon_dotprod.c`,
+     `jnt_convolve_neon_dotprod.c`, `convolve2.c`, `variance.c`,
+     `trellis_quant.c`, `tip.c`, `coding_loop.c`):
+     - Splits `>64×64` `im_block` / `temp` / `trellis` / `txbs` / `bacp_block_data`
+       and non-power-of-2 split fallbacks into `NOINLINE` cold helpers, shrinking
+       hot stack frames across all major 8-bit kernels:
+       `av2_convolve_2d_facade_lbd` (`132.4 KB -> 0.3 KB`, code `55.2 KB -> 24.0 KB`),
+       `svt_av2_{convolve_2d_sr,jnt_convolve_2d}_neon_dotprod` (`131.5 KB -> 0.2/0.1 KB`),
+       `av2_trellis_quant` (`132.1 KB -> 8.5 KB` for `eob <= 64`),
+       `av2_find_best_sub_pixel_tree_lbd` / `avm_upsampled_pred_c` (`72.2 KB -> 6.2/6.0 KB`,
+       `stride=64`), `update_b` (`68.0 KB -> 14.0 KB`), and
+       `tip_build_inter_predictors_8x8_and_bigger_lbd` (`36.5 KB -> 4.2 KB`),
+       reducing L2 refills by **−3.6% (M5)** / **−4.6% (M11)** and M11 CPU cycles
+       by **−1.1%** (100% bit-exact).
 3. **Pipeline concurrency**:
    - Signals `frame_context_updated` early and enables opportunistic non-blocking
      `tip_first` scheduling (`pic_demux_results.h`, `rest_process.c`,

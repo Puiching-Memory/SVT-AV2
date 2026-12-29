@@ -348,6 +348,126 @@ static void restore_av2x_txb_ctx(MACROBLOCK* x, const Av2xMdCtx* md_state) {
     }
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SVT_CL_NOINLINE __attribute__((noinline))
+#define SVT_CL_COLD __attribute__((noinline, cold))
+#else
+#define SVT_CL_NOINLINE
+#define SVT_CL_COLD
+#endif
+
+static inline void record_block_coeffs_walk(
+    PictureControlSet* pcs, ModeDecisionContext* md_ctx, BlkStruct* blk_ptr, const PictureBufferDesc* md_coeff,
+    AV2_COMMON* cm, MACROBLOCK* x, MACROBLOCKD* xd, MB_MODE_INFO* mbmi, BLOCK_SIZE bsize, uint32_t coeff_org,
+    uint16_t cb_offset_uv, struct tokenize_b_args* args, TxbBlockInfo* txbs, int max_txbs, uint16_t* eobs_y,
+    uint16_t* bobs_y, int max_idx_y, TxbBlockInfo* uv_txbs, int max_uv_txbs, uint16_t* eobs_u, uint16_t* eobs_v,
+    uint16_t* bobs_u, uint16_t* bobs_v, uint32_t n_uv) {
+    const int n_txbs = xd->tree_type == CHROMA_PART
+        ? 0
+        : svt_av2_get_txb_blocks(xd, mbmi, AVM_PLANE_Y, txbs, max_txbs);
+    assert(n_txbs > 0 || xd->tree_type == CHROMA_PART);
+
+    for (int i = 0; i < n_txbs; ++i) {
+        assert(txbs[i].block < max_idx_y);
+        (void)max_idx_y;
+        eobs_y[txbs[i].block] = blk_ptr->eob_per_tx[AVM_PLANE_Y][i];
+        bobs_y[txbs[i].block] = 0;
+    }
+
+    x->plane[AVM_PLANE_Y].qcoeff              = (tran_low_t*)md_coeff->y_buffer;
+    x->plane[AVM_PLANE_Y].eobs                = eobs_y;
+    x->plane[AVM_PLANE_Y].bobs                = bobs_y;
+    x->mbmi_ext_frame->cb_offset[AVM_PLANE_Y] = (int)coeff_org;
+    for (int i = 0; i < n_txbs; ++i) {
+        const TX_TYPE tx_type  = av2_get_tx_type(xd,
+                                                 PLANE_TYPE_Y,
+                                                 txbs[i].blk_row,
+                                                 txbs[i].blk_col,
+                                                 txbs[i].tx_size,
+                                                 is_reduced_tx_set_used(cm, PLANE_TYPE_Y));
+        const int     is_inter = is_inter_block(mbmi, xd->tree_type);
+        if ((cm->seq_params.enable_fsc && mbmi->fsc_mode[PLANE_TYPE_Y] && tx_type.primary_tx == IDTX) ||
+            use_inter_fsc(cm, PLANE_TYPE_Y, tx_type.primary_tx, is_inter)) {
+            set_bob(x, AVM_PLANE_Y, txbs[i].block, txbs[i].tx_size, IDTX);
+        }
+    }
+    for (int i = 0; i < n_txbs; ++i) {
+        xd->mi[0]->txb_idx = txbs[i].txb_idx;
+        av2_update_and_record_txb_context(
+            AVM_PLANE_Y, txbs[i].block, txbs[i].blk_row, txbs[i].blk_col, bsize, txbs[i].tx_size, args);
+    }
+
+    if (md_ctx->has_uv) {
+        const BLOCK_SIZE plane_bsize_av2 = get_mb_plane_block_size(
+            xd, mbmi, AVM_PLANE_U, pcs->scs->subsampling_x, pcs->scs->subsampling_y);
+        const int uv_txb_cnt = svt_av2_get_txb_blocks(xd, mbmi, AVM_PLANE_U, uv_txbs, max_uv_txbs);
+        uint16_t* const eobs_uv_p[2] = {eobs_u, eobs_v};
+        uint16_t* const bobs_uv_p[2] = {bobs_u, bobs_v};
+        for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; ++plane) {
+            uint16_t* const eobs_p = eobs_uv_p[plane - AVM_PLANE_U];
+            uint16_t* const bobs_p = bobs_uv_p[plane - AVM_PLANE_U];
+            memset(eobs_p, 0, n_uv * sizeof(eobs_p[0]));
+            memset(bobs_p, 0, n_uv * sizeof(bobs_p[0]));
+            for (int i = 0; i < uv_txb_cnt; ++i) {
+                assert(uv_txbs[i].block < (int)n_uv);
+                eobs_p[uv_txbs[i].block] = blk_ptr->eob_per_tx[plane][i];
+            }
+            x->plane[plane].qcoeff = (tran_low_t*)((plane == AVM_PLANE_U) ? md_coeff->u_buffer : md_coeff->v_buffer);
+            x->plane[plane].eobs   = eobs_p;
+            x->plane[plane].bobs   = bobs_p;
+            x->mbmi_ext_frame->cb_offset[plane] = (int)cb_offset_uv;
+            for (int i = 0; i < uv_txb_cnt; ++i) {
+                av2_update_and_record_txb_context(plane,
+                                                  uv_txbs[i].block,
+                                                  uv_txbs[i].blk_row,
+                                                  uv_txbs[i].blk_col,
+                                                  plane_bsize_av2,
+                                                  uv_txbs[i].tx_size,
+                                                  args);
+            }
+        }
+    }
+}
+
+static SVT_CL_COLD void record_block_coeffs_walk_large(
+    PictureControlSet* pcs, ModeDecisionContext* md_ctx, BlkStruct* blk_ptr, const PictureBufferDesc* md_coeff,
+    AV2_COMMON* cm, MACROBLOCK* x, MACROBLOCKD* xd, MB_MODE_INFO* mbmi, BLOCK_SIZE bsize, uint32_t coeff_org,
+    uint16_t cb_offset_uv, struct tokenize_b_args* args) {
+    TxbBlockInfo   txbs[MAX_TXBS_PER_BLOCK];
+    uint16_t       eobs_y[MAX_TXB_BLOCK_INDEX];
+    uint16_t       bobs_y[MAX_TXB_BLOCK_INDEX];
+    TxbBlockInfo   uv_txbs[MAX_TXBS_PER_BLOCK];
+    uint16_t       eobs_u[MAX_TXB_BLOCK_INDEX];
+    uint16_t       eobs_v[MAX_TXB_BLOCK_INDEX];
+    uint16_t       bobs_u[MAX_TXB_BLOCK_INDEX];
+    uint16_t       bobs_v[MAX_TXB_BLOCK_INDEX];
+    const uint32_t n_uv = MAX_TXB_BLOCK_INDEX_UV(pcs->scs->subsampling_x, pcs->scs->subsampling_y);
+    record_block_coeffs_walk(pcs,
+                             md_ctx,
+                             blk_ptr,
+                             md_coeff,
+                             cm,
+                             x,
+                             xd,
+                             mbmi,
+                             bsize,
+                             coeff_org,
+                             cb_offset_uv,
+                             args,
+                             txbs,
+                             MAX_TXBS_PER_BLOCK,
+                             eobs_y,
+                             bobs_y,
+                             MAX_TXB_BLOCK_INDEX,
+                             uv_txbs,
+                             MAX_TXBS_PER_BLOCK,
+                             eobs_u,
+                             eobs_v,
+                             bobs_u,
+                             bobs_v,
+                             n_uv);
+}
+
 // Record the coefficients, eobs and bobs of this block into the superblock coefficient buffer
 // that entropy coding reads, and, when coefficient CDF updates are enabled, adapt the
 // coeff-related CDFs over the same walk.
@@ -481,85 +601,52 @@ static void record_block_coeffs(PictureControlSet* pcs, EncDecContext* ctx, BlkS
 
     struct tokenize_b_args args = {cm, x, allow_update_cdf};
 
-    // Luma: one call per transform block of the block, in entropy coder order, with the block
-    // index, position and size AVM's tokenize_vartx() would pass. cb_offset[] carries the
-    // block's own base in the superblock coefficient buffer, which every offset derived inside
-    // the record function is relative to. (An SDP chroma-tree block has no luma.)
-    TxbBlockInfo txbs[MAX_TXBS_PER_BLOCK];
-    const int    n_txbs = xd->tree_type == CHROMA_PART
-        ? 0
-        : svt_av2_get_txb_blocks(xd, mbmi, AVM_PLANE_Y, txbs, MAX_TXBS_PER_BLOCK);
-    assert(n_txbs > 0 || xd->tree_type == CHROMA_PART);
-
-    // AVM indexes eobs/bobs by the 4x4-unit index of the transform block, while MD hands them
-    // over compacted into entropy coder order; scatter them back. Only the entries the walk
-    // below visits are read, so the rest is left untouched.
-    uint16_t eobs_y[MAX_TXB_BLOCK_INDEX];
-    uint16_t bobs_y[MAX_TXB_BLOCK_INDEX];
-    for (int i = 0; i < n_txbs; ++i) {
-        assert(txbs[i].block < MAX_TXB_BLOCK_INDEX);
-        eobs_y[txbs[i].block] = blk_ptr->eob_per_tx[AVM_PLANE_Y][i];
-        bobs_y[txbs[i].block] = 0;
-    }
-
-    x->plane[AVM_PLANE_Y].qcoeff              = (tran_low_t*)md_coeff->y_buffer;
-    x->plane[AVM_PLANE_Y].eobs                = eobs_y;
-    x->plane[AVM_PLANE_Y].bobs                = bobs_y;
-    x->mbmi_ext_frame->cb_offset[AVM_PLANE_Y] = (int)coeff_org;
-    // FSC TUs code the first nonzero position (BOB); derive it from the final coefficients as av2_quant does.
-    // av2_update_and_record_txb_context() records it for entropy coding along with the eob.
-    for (int i = 0; i < n_txbs; ++i) {
-        const TX_TYPE tx_type  = av2_get_tx_type(xd,
-                                                 PLANE_TYPE_Y,
-                                                 txbs[i].blk_row,
-                                                 txbs[i].blk_col,
-                                                 txbs[i].tx_size,
-                                                 is_reduced_tx_set_used(cm, PLANE_TYPE_Y));
-        const int     is_inter = is_inter_block(mbmi, xd->tree_type);
-        if ((cm->seq_params.enable_fsc && mbmi->fsc_mode[PLANE_TYPE_Y] && tx_type.primary_tx == IDTX) ||
-            use_inter_fsc(cm, PLANE_TYPE_Y, tx_type.primary_tx, is_inter)) {
-            set_bob(x, AVM_PLANE_Y, txbs[i].block, txbs[i].tx_size, IDTX);
-        }
-    }
-    for (int i = 0; i < n_txbs; ++i) {
-        xd->mi[0]->txb_idx = txbs[i].txb_idx;
-        av2_update_and_record_txb_context(
-            AVM_PLANE_Y, txbs[i].block, txbs[i].blk_row, txbs[i].blk_col, bsize, txbs[i].tx_size, &args);
-    }
-
-    // Chroma has no TX partitions, but it still takes more than one max-size transform once the
-    // luma block is above 128x128
-    if (md_ctx->has_uv) {
-        const BLOCK_SIZE plane_bsize_av2 = get_mb_plane_block_size(
-            xd, mbmi, AVM_PLANE_U, pcs->scs->subsampling_x, pcs->scs->subsampling_y);
-        TxbBlockInfo     uv_txbs[MAX_TXBS_PER_BLOCK];
-        const int        uv_txb_cnt = svt_av2_get_txb_blocks(xd, mbmi, AVM_PLANE_U, uv_txbs, MAX_TXBS_PER_BLOCK);
-        // The chroma block index range is the luma one scaled by the chroma area: sized for 4:4:4, cleared over the
-        // range of the color format
-        const uint32_t n_uv = MAX_TXB_BLOCK_INDEX_UV(pcs->scs->subsampling_x, pcs->scs->subsampling_y);
-        uint16_t       eobs_uv[MAX_MB_PLANE][MAX_TXB_BLOCK_INDEX];
-        uint16_t       bobs_uv[MAX_MB_PLANE][MAX_TXB_BLOCK_INDEX];
-        for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; ++plane) {
-            memset(eobs_uv[plane], 0, n_uv * sizeof(eobs_uv[plane][0]));
-            memset(bobs_uv[plane], 0, n_uv * sizeof(bobs_uv[plane][0]));
-            for (int i = 0; i < uv_txb_cnt; ++i) {
-                assert(uv_txbs[i].block < (int)n_uv);
-                eobs_uv[plane][uv_txbs[i].block] = blk_ptr->eob_per_tx[plane][i];
-            }
-            x->plane[plane].qcoeff = (tran_low_t*)((plane == AVM_PLANE_U) ? md_coeff->u_buffer : md_coeff->v_buffer);
-            x->plane[plane].eobs   = eobs_uv[plane];
-            x->plane[plane].bobs   = bobs_uv[plane];
-            x->mbmi_ext_frame->cb_offset[plane] = (int)cb_offset_uv;
-            for (int i = 0; i < uv_txb_cnt; ++i) {
-                av2_update_and_record_txb_context(plane,
-                                                  uv_txbs[i].block,
-                                                  uv_txbs[i].blk_row,
-                                                  uv_txbs[i].blk_col,
-                                                  plane_bsize_av2,
-                                                  uv_txbs[i].tx_size,
-                                                  &args);
-            }
-        }
+    // Fast small-stack path for <= 64x64 blocks (64x64 has at most 256 4x4 TXBs),
+    // avoiding a 68 KB stack frame on every coded block in update_b().
+    const BLOCK_SIZE uv_bsize_check = md_ctx->has_uv
+        ? get_mb_plane_block_size(xd, mbmi, AVM_PLANE_U, pcs->scs->subsampling_x, pcs->scs->subsampling_y)
+        : BLOCK_4X4;
+    if (block_size_wide[bsize] <= 64 && block_size_high[bsize] <= 64 &&
+        (!md_ctx->has_uv ||
+         (block_size_wide[uv_bsize_check] <= 64 && block_size_high[uv_bsize_check] <= 64))) {
+        TxbBlockInfo   txbs[256];
+        uint16_t       eobs_y[256];
+        uint16_t       bobs_y[256];
+        TxbBlockInfo   uv_txbs[256];
+        uint16_t       eobs_u[256];
+        uint16_t       eobs_v[256];
+        uint16_t       bobs_u[256];
+        uint16_t       bobs_v[256];
+        const uint32_t n_uv_small = md_ctx->has_uv
+            ? (uint32_t)((block_size_wide[uv_bsize_check] >> 2) * (block_size_high[uv_bsize_check] >> 2))
+            : 1u;
+        record_block_coeffs_walk(pcs,
+                                 md_ctx,
+                                 blk_ptr,
+                                 md_coeff,
+                                 cm,
+                                 x,
+                                 xd,
+                                 mbmi,
+                                 bsize,
+                                 coeff_org,
+                                 cb_offset_uv,
+                                 &args,
+                                 txbs,
+                                 256,
+                                 eobs_y,
+                                 bobs_y,
+                                 256,
+                                 uv_txbs,
+                                 256,
+                                 eobs_u,
+                                 eobs_v,
+                                 bobs_u,
+                                 bobs_v,
+                                 n_uv_small);
+    } else {
+        record_block_coeffs_walk_large(
+            pcs, md_ctx, blk_ptr, md_coeff, cm, x, xd, mbmi, bsize, coeff_org, cb_offset_uv, &args);
     }
 
     restore_av2x_txb_ctx(x, &saved_txb_ctx);

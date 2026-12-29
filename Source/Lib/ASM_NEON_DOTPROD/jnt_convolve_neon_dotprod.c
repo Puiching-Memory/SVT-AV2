@@ -571,6 +571,93 @@ extern void svt_jnt_convolve_2d_8tap_dotprod_asm(const uint8_t* src, int src_str
                                                  const uint8_t* perm_tbl, int mode, uint32_t fwd_bck_packed);
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SVT_JNT_NOINLINE __attribute__((noinline))
+#define SVT_JNT_COLD __attribute__((noinline, cold))
+#else
+#define SVT_JNT_NOINLINE
+#define SVT_JNT_COLD
+#endif
+
+static inline void jnt_convolve_2d_im_run_neon_dotprod(const uint8_t* src_ptr, int src_stride, uint8_t* dst8,
+                                                       int dst8_stride, int w, int h, int im_h, int im_stride,
+                                                       int clamped_y_taps, const int16_t* x_filter_ptr,
+                                                       const int16_t* y_filter_ptr, ConvolveParams* conv_params,
+                                                       int16_t* im_block) {
+    const int16x8_t y_filter = vld1q_s16(y_filter_ptr);
+
+    jnt_convolve_2d_horiz_neon_dotprod(src_ptr, src_stride, im_block, im_stride, x_filter_ptr, im_h, w);
+
+    if (clamped_y_taps == 6) {
+        if (conv_params->do_average) {
+            if (UNLIKELY(conv_params->use_jnt_comp_avg)) {
+                dist_wtd_convolve_2d_vert_6tap_dist_wtd_avg_neon(
+                    im_block, im_stride, dst8, dst8_stride, conv_params, y_filter, h, w);
+            } else {
+                dist_wtd_convolve_2d_vert_6tap_avg_neon(
+                    im_block, im_stride, dst8, dst8_stride, conv_params, y_filter, h, w);
+            }
+        } else {
+            dist_wtd_convolve_2d_vert_6tap_neon(im_block, im_stride, conv_params, y_filter, h, w);
+        }
+    } else {
+        if (conv_params->do_average) {
+            if (UNLIKELY(conv_params->use_jnt_comp_avg)) {
+                dist_wtd_convolve_2d_vert_8tap_dist_wtd_avg_neon(
+                    im_block, im_stride, dst8, dst8_stride, conv_params, y_filter, h, w);
+            } else {
+                dist_wtd_convolve_2d_vert_8tap_avg_neon(
+                    im_block, im_stride, dst8, dst8_stride, conv_params, y_filter, h, w);
+            }
+        } else {
+            dist_wtd_convolve_2d_vert_8tap_neon(im_block, im_stride, conv_params, y_filter, h, w);
+        }
+    }
+}
+
+static SVT_JNT_NOINLINE void jnt_convolve_2d_im_small_neon_dotprod(const uint8_t* src_ptr, int src_stride,
+                                                                   uint8_t* dst8, int dst8_stride, int w, int h,
+                                                                   int im_h, int im_stride, int clamped_y_taps,
+                                                                   const int16_t* x_filter_ptr,
+                                                                   const int16_t* y_filter_ptr,
+                                                                   ConvolveParams* conv_params) {
+    DECLARE_ALIGNED(16, int16_t, im_block[(64 + SUBPEL_TAPS - 1) * 64]);
+    jnt_convolve_2d_im_run_neon_dotprod(src_ptr,
+                                        src_stride,
+                                        dst8,
+                                        dst8_stride,
+                                        w,
+                                        h,
+                                        im_h,
+                                        im_stride,
+                                        clamped_y_taps,
+                                        x_filter_ptr,
+                                        y_filter_ptr,
+                                        conv_params,
+                                        im_block);
+}
+
+static SVT_JNT_COLD void jnt_convolve_2d_im_large_neon_dotprod(const uint8_t* src_ptr, int src_stride, uint8_t* dst8,
+                                                               int dst8_stride, int w, int h, int im_h, int im_stride,
+                                                               int clamped_y_taps, const int16_t* x_filter_ptr,
+                                                               const int16_t* y_filter_ptr,
+                                                               ConvolveParams* conv_params) {
+    DECLARE_ALIGNED(16, int16_t, im_block[(MAX_SB_SIZE + SUBPEL_TAPS - 1) * MAX_SB_SIZE]);
+    jnt_convolve_2d_im_run_neon_dotprod(src_ptr,
+                                        src_stride,
+                                        dst8,
+                                        dst8_stride,
+                                        w,
+                                        h,
+                                        im_h,
+                                        im_stride,
+                                        clamped_y_taps,
+                                        x_filter_ptr,
+                                        y_filter_ptr,
+                                        conv_params,
+                                        im_block);
+}
+
 void svt_av2_jnt_convolve_2d_neon_dotprod(const uint8_t* src, int src_stride, uint8_t* dst8, int dst8_stride, int w,
                                           int h, const SV1_InterpFilterParams* filter_params_x,
                                           const SV1_InterpFilterParams* filter_params_y, const int subpel_x_qn,
@@ -643,36 +730,32 @@ void svt_av2_jnt_convolve_2d_neon_dotprod(const uint8_t* src, int src_stride, ui
     }
 #endif
 
-    DECLARE_ALIGNED(16, int16_t, im_block[(MAX_SB_SIZE + SUBPEL_TAPS - 1) * MAX_SB_SIZE]);
-
-    const int16x8_t y_filter = vld1q_s16(y_filter_ptr);
-
-    jnt_convolve_2d_horiz_neon_dotprod(src_ptr, src_stride, im_block, im_stride, x_filter_ptr, im_h, w);
-
-    if (clamped_y_taps == 6) {
-        if (conv_params->do_average) {
-            if (UNLIKELY(conv_params->use_jnt_comp_avg)) {
-                dist_wtd_convolve_2d_vert_6tap_dist_wtd_avg_neon(
-                    im_block, im_stride, dst8, dst8_stride, conv_params, y_filter, h, w);
-            } else {
-                dist_wtd_convolve_2d_vert_6tap_avg_neon(
-                    im_block, im_stride, dst8, dst8_stride, conv_params, y_filter, h, w);
-            }
-        } else {
-            dist_wtd_convolve_2d_vert_6tap_neon(im_block, im_stride, conv_params, y_filter, h, w);
-        }
+    if (w <= 64 && h <= 64) {
+        jnt_convolve_2d_im_small_neon_dotprod(src_ptr,
+                                              src_stride,
+                                              dst8,
+                                              dst8_stride,
+                                              w,
+                                              h,
+                                              im_h,
+                                              im_stride,
+                                              clamped_y_taps,
+                                              x_filter_ptr,
+                                              y_filter_ptr,
+                                              conv_params);
     } else {
-        if (conv_params->do_average) {
-            if (UNLIKELY(conv_params->use_jnt_comp_avg)) {
-                dist_wtd_convolve_2d_vert_8tap_dist_wtd_avg_neon(
-                    im_block, im_stride, dst8, dst8_stride, conv_params, y_filter, h, w);
-            } else {
-                dist_wtd_convolve_2d_vert_8tap_avg_neon(
-                    im_block, im_stride, dst8, dst8_stride, conv_params, y_filter, h, w);
-            }
-        } else {
-            dist_wtd_convolve_2d_vert_8tap_neon(im_block, im_stride, conv_params, y_filter, h, w);
-        }
+        jnt_convolve_2d_im_large_neon_dotprod(src_ptr,
+                                              src_stride,
+                                              dst8,
+                                              dst8_stride,
+                                              w,
+                                              h,
+                                              im_h,
+                                              im_stride,
+                                              clamped_y_taps,
+                                              x_filter_ptr,
+                                              y_filter_ptr,
+                                              conv_params);
     }
 }
 

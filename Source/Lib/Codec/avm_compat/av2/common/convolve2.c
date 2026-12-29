@@ -607,6 +607,57 @@ static void convolve_lbd_split(ConvolveLbdFunc convolve, const uint8_t *src, int
     }
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SVT_FACADE_COLD __attribute__((noinline, cold))
+#else
+#define SVT_FACADE_COLD
+#endif
+
+static SVT_FACADE_COLD void convolve_2d_facade_compound_lbd_split(
+    const uint8_t *src, int src_stride, uint8_t *dst, int dst_stride, const int w, const int h,
+    const InterpFilterParams *filter_params_x, const InterpFilterParams *filter_params_y, const int subpel_x_qn,
+    const int subpel_y_qn, ConvolveParams *params) {
+    const bool                   need_x = subpel_x_qn != 0;
+    const bool                   need_y = subpel_y_qn != 0;
+    const SV1_InterpFilterParams fx     = lbd_filter_params(filter_params_x, w, filter_params_y, h);
+    const SV1_InterpFilterParams fy     = lbd_filter_params(filter_params_y, h, filter_params_x, w);
+    ConvolveLbdFunc              convolve;
+    if (!need_x && !need_y) {
+        convolve = svt_av2_jnt_convolve_2d_copy;
+    } else if (need_x && !need_y) {
+        convolve = svt_av2_jnt_convolve_x;
+    } else if (!need_x && need_y) {
+        convolve = svt_av2_jnt_convolve_y;
+    } else {
+        assert(need_x && need_y);
+        convolve = svt_av2_jnt_convolve_2d;
+    }
+    convolve_lbd_split(convolve, src, src_stride, dst, dst_stride, w, h, &fx, &fy, subpel_x_qn, subpel_y_qn, params);
+}
+
+static SVT_FACADE_COLD void convolve_2d_facade_single_lbd_split(
+    const uint8_t *src, int src_stride, uint8_t *dst, int dst_stride, const int w, const int h,
+    const InterpFilterParams *filter_params_x, const InterpFilterParams *filter_params_y, const int subpel_x_qn,
+    const int subpel_y_qn, ConvolveParams *conv_params) {
+    const bool                   need_x = subpel_x_qn != 0;
+    const bool                   need_y = subpel_y_qn != 0;
+    const SV1_InterpFilterParams fx     = lbd_filter_params(filter_params_x, w, filter_params_y, h);
+    const SV1_InterpFilterParams fy     = lbd_filter_params(filter_params_y, h, filter_params_x, w);
+    ConvolveLbdFunc              convolve;
+    if (!need_x && !need_y) {
+        convolve = svt_av2_convolve_2d_copy_sr;
+    } else if (need_x && !need_y) {
+        convolve = svt_av2_convolve_x_sr;
+    } else if (!need_x && need_y) {
+        convolve = svt_av2_convolve_y_sr;
+    } else {
+        assert(need_x && need_y);
+        convolve = svt_av2_convolve_2d_sr;
+    }
+    convolve_lbd_split(
+        convolve, src, src_stride, dst, dst_stride, w, h, &fx, &fy, subpel_x_qn, subpel_y_qn, conv_params);
+}
+
 // 8-bit version of highbd_convolve_2d_facade_compound(), with the same samples at bd = 8
 static void convolve_2d_facade_compound_lbd(const uint8_t *src, int src_stride, uint8_t *dst, int dst_stride,
                                             const int w, const int h, const InterpFilterParams *filter_params_x,
@@ -644,20 +695,8 @@ static void convolve_2d_facade_compound_lbd(const uint8_t *src, int src_stride, 
         return;
     }
 
-    const SV1_InterpFilterParams fx = lbd_filter_params(filter_params_x, w, filter_params_y, h);
-    const SV1_InterpFilterParams fy = lbd_filter_params(filter_params_y, h, filter_params_x, w);
-    ConvolveLbdFunc              convolve;
-    if (!need_x && !need_y) {
-        convolve = svt_av2_jnt_convolve_2d_copy;
-    } else if (need_x && !need_y) {
-        convolve = svt_av2_jnt_convolve_x;
-    } else if (!need_x && need_y) {
-        convolve = svt_av2_jnt_convolve_y;
-    } else {
-        assert(need_x && need_y);
-        convolve = svt_av2_jnt_convolve_2d;
-    }
-    convolve_lbd_split(convolve, src, src_stride, dst, dst_stride, w, h, &fx, &fy, subpel_x_qn, subpel_y_qn, &params);
+    convolve_2d_facade_compound_lbd_split(
+        src, src_stride, dst, dst_stride, w, h, filter_params_x, filter_params_y, subpel_x_qn, subpel_y_qn, &params);
 }
 
 // 8-bit version of highbd_convolve_2d_facade_single(), with the same samples at bd = 8
@@ -697,20 +736,17 @@ static void convolve_2d_facade_single_lbd(const uint8_t *src, int src_stride, ui
         return;
     }
 
-    const SV1_InterpFilterParams fx = lbd_filter_params(filter_params_x, w, filter_params_y, h);
-    const SV1_InterpFilterParams fy = lbd_filter_params(filter_params_y, h, filter_params_x, w);
-    ConvolveLbdFunc              convolve;
-    if (!need_x && !need_y) {
-        convolve = svt_av2_convolve_2d_copy_sr;
-    } else if (need_x && !need_y) {
-        convolve = svt_av2_convolve_x_sr;
-    } else if (!need_x && need_y) {
-        convolve = svt_av2_convolve_y_sr;
-    } else {
-        assert(need_x && need_y);
-        convolve = svt_av2_convolve_2d_sr;
-    }
-    convolve_lbd_split(convolve, src, src_stride, dst, dst_stride, w, h, &fx, &fy, subpel_x_qn, subpel_y_qn, conv_params);
+    convolve_2d_facade_single_lbd_split(src,
+                                        src_stride,
+                                        dst,
+                                        dst_stride,
+                                        w,
+                                        h,
+                                        filter_params_x,
+                                        filter_params_y,
+                                        subpel_x_qn,
+                                        subpel_y_qn,
+                                        conv_params);
 }
 
 void av2_convolve_2d_facade_lbd(const uint8_t *src, int src_stride, uint8_t *dst, int dst_stride, int w, int h,

@@ -1019,10 +1019,18 @@ and all_zero, back track until it reaches eob.
 |               |           |    Odd       |     7      |
 |--------------------------------------------------------
 */
-int av2_trellis_quant(const AV2_COMMON *cm, MACROBLOCK *x, int plane,
-                      int block, TX_SIZE tx_size, TX_TYPE tx_type,
-                      const TXB_CTX *const txb_ctx,
-                      int *rate_cost, int sharpness) {
+#if defined(__GNUC__) || defined(__clang__)
+#define SVT_TCQ_NOINLINE __attribute__((noinline))
+#define SVT_TCQ_COLD __attribute__((noinline, cold))
+#else
+#define SVT_TCQ_NOINLINE
+#define SVT_TCQ_COLD
+#endif
+
+static SVT_TCQ_NOINLINE int av2_trellis_quant_core(
+    const AV2_COMMON *cm, MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
+    TX_TYPE tx_type, const TXB_CTX *const txb_ctx, int *rate_cost,
+    int sharpness, tcq_node_t *trellis, uint16_t *block_eob_rate) {
   MACROBLOCKD *xd = &x->e_mbd;
   const struct macroblock_plane *p = &x->plane[plane];
 
@@ -1081,10 +1089,8 @@ int av2_trellis_quant(const AV2_COMMON *cm, MACROBLOCK *x, int plane,
   int si = eob - 1;
   // populate trellis
   assert(si < MAX_TRELLIS);
-  tcq_node_t trellis[MAX_TRELLIS * TCQ_MAX_STATES];
 
   // Precalc block eob rate.
-  uint16_t block_eob_rate[MAX_TRELLIS];
   av2_calc_block_eob_rate(x, plane, tx_size, eob, block_eob_rate);
 
   // Collect TCQ related parameters.
@@ -1175,4 +1181,44 @@ int av2_trellis_quant(const AV2_COMMON *cm, MACROBLOCK *x, int plane,
   *rate_cost = accu_rate;
 
   return eob;
+}
+
+static SVT_TCQ_NOINLINE int av2_trellis_quant_med(
+    const AV2_COMMON *cm, MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
+    TX_TYPE tx_type, const TXB_CTX *const txb_ctx, int *rate_cost,
+    int sharpness) {
+  tcq_node_t trellis[256 * TCQ_MAX_STATES];
+  uint16_t block_eob_rate[256];
+  return av2_trellis_quant_core(cm, x, plane, block, tx_size, tx_type, txb_ctx,
+                                rate_cost, sharpness, trellis, block_eob_rate);
+}
+
+static SVT_TCQ_COLD int av2_trellis_quant_large(
+    const AV2_COMMON *cm, MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
+    TX_TYPE tx_type, const TXB_CTX *const txb_ctx, int *rate_cost,
+    int sharpness) {
+  tcq_node_t trellis[MAX_TRELLIS * TCQ_MAX_STATES];
+  uint16_t block_eob_rate[MAX_TRELLIS];
+  return av2_trellis_quant_core(cm, x, plane, block, tx_size, tx_type, txb_ctx,
+                                rate_cost, sharpness, trellis, block_eob_rate);
+}
+
+int av2_trellis_quant(const AV2_COMMON *cm, MACROBLOCK *x, int plane,
+                      int block, TX_SIZE tx_size, TX_TYPE tx_type,
+                      const TXB_CTX *const txb_ctx,
+                      int *rate_cost, int sharpness) {
+  const int eob = x->plane[plane].eobs[block];
+  if (eob <= 64) {
+    tcq_node_t trellis[64 * TCQ_MAX_STATES];
+    uint16_t block_eob_rate[64];
+    return av2_trellis_quant_core(cm, x, plane, block, tx_size, tx_type,
+                                  txb_ctx, rate_cost, sharpness, trellis,
+                                  block_eob_rate);
+  }
+  if (eob <= 256) {
+    return av2_trellis_quant_med(cm, x, plane, block, tx_size, tx_type, txb_ctx,
+                                 rate_cost, sharpness);
+  }
+  return av2_trellis_quant_large(cm, x, plane, block, tx_size, tx_type, txb_ctx,
+                                 rate_cost, sharpness);
 }

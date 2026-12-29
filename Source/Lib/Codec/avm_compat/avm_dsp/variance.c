@@ -736,6 +736,42 @@ void avm_highbd_comp_avg_upsampled_pred_c(MACROBLOCKD* xd, const struct AV2Commo
     }
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SVT_VAR_COLD __attribute__((noinline, cold))
+#else
+#define SVT_VAR_COLD
+#endif
+
+static SVT_VAR_COLD void avm_upsampled_pred_2d_large_c(uint8_t* comp_pred, int width, int height, int subpel_y_q3,
+                                                       const uint8_t* ref, int ref_stride, const int16_t* kernel_x,
+                                                       const int16_t* kernel_y, int full_pre, int vert_taps,
+                                                       int vert_pre) {
+    DECLARE_ALIGNED(16, uint8_t, temp[((MAX_SB_SIZE + 16) + 16) * MAX_SB_SIZE]);
+    const int intermediate_height = (((height - 1) * 8 + subpel_y_q3) >> 3) + vert_taps;
+    assert(intermediate_height <= (MAX_SB_SIZE * 2 + 16) + 16);
+    uint8_t* const temp_start_horiz = temp + (full_pre - vert_pre) * MAX_SB_SIZE;
+    svt_aom_convolve8_horiz(ref - ref_stride * vert_pre,
+                            ref_stride,
+                            temp_start_horiz,
+                            MAX_SB_SIZE,
+                            kernel_x,
+                            16,
+                            NULL,
+                            -1,
+                            width,
+                            intermediate_height);
+    svt_aom_convolve8_vert(temp + MAX_SB_SIZE * full_pre,
+                           MAX_SB_SIZE,
+                           comp_pred,
+                           width,
+                           NULL,
+                           -1,
+                           kernel_y,
+                           16,
+                           width,
+                           height);
+}
+
 // The 8-bit twins of the two predictions above
 void avm_upsampled_pred_c(MACROBLOCKD* xd, const struct AV2Common* const cm, int mi_row, int mi_col, const MV* const mv,
                           uint8_t* comp_pred, int width, int height, int subpel_x_q3, int subpel_y_q3,
@@ -762,7 +798,6 @@ void avm_upsampled_pred_c(MACROBLOCKD* xd, const struct AV2Common* const cm, int
         const int16_t* const kernel = av2_get_interp_filter_subpel_kernel(filter, subpel_y_q3 << 1);
         svt_aom_convolve8_vert(ref, ref_stride, comp_pred, width, NULL, -1, kernel, 16, width, height);
     } else {
-        DECLARE_ALIGNED(16, uint8_t, temp[((MAX_SB_SIZE + 16) + 16) * MAX_SB_SIZE]);
         const int16_t* const kernel_x = av2_get_interp_filter_subpel_kernel(filter, subpel_x_q3 << 1);
         const int16_t* const kernel_y = av2_get_interp_filter_subpel_kernel(filter, subpel_y_q3 << 1);
         const int            full_pre = (filter->taps >> 1) - 1;
@@ -781,29 +816,25 @@ void avm_upsampled_pred_c(MACROBLOCKD* xd, const struct AV2Common* const cm, int
         const int vert_taps = filter->taps;
         const int vert_pre  = full_pre;
 #endif
-        const int intermediate_height = (((height - 1) * 8 + subpel_y_q3) >> 3) + vert_taps;
-        assert(intermediate_height <= (MAX_SB_SIZE * 2 + 16) + 16);
-        uint8_t* const temp_start_horiz = temp + (full_pre - vert_pre) * MAX_SB_SIZE;
-        svt_aom_convolve8_horiz(ref - ref_stride * vert_pre,
-                                ref_stride,
-                                temp_start_horiz,
-                                MAX_SB_SIZE,
-                                kernel_x,
-                                16,
-                                NULL,
-                                -1,
-                                width,
-                                intermediate_height);
-        svt_aom_convolve8_vert(temp + MAX_SB_SIZE * full_pre,
-                               MAX_SB_SIZE,
-                               comp_pred,
-                               width,
-                               NULL,
-                               -1,
-                               kernel_y,
-                               16,
-                               width,
-                               height);
+        if (width <= 64 && height <= 64) {
+            DECLARE_ALIGNED(16, uint8_t, temp[(64 + 32) * 64]);
+            const int      intermediate_height = (((height - 1) * 8 + subpel_y_q3) >> 3) + vert_taps;
+            uint8_t* const temp_start_horiz    = temp + (full_pre - vert_pre) * 64;
+            svt_aom_convolve8_horiz(ref - ref_stride * vert_pre,
+                                    ref_stride,
+                                    temp_start_horiz,
+                                    64,
+                                    kernel_x,
+                                    16,
+                                    NULL,
+                                    -1,
+                                    width,
+                                    intermediate_height);
+            svt_aom_convolve8_vert(temp + 64 * full_pre, 64, comp_pred, width, NULL, -1, kernel_y, 16, width, height);
+        } else {
+            avm_upsampled_pred_2d_large_c(
+                comp_pred, width, height, subpel_y_q3, ref, ref_stride, kernel_x, kernel_y, full_pre, vert_taps, vert_pre);
+        }
     }
 }
 

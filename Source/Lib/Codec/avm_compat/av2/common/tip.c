@@ -1007,6 +1007,57 @@ static NOINLINE void tip_build_inter_predictors_8x8_lbd_with_bufs(
       dst1_16_refinemv, ref_area, tip_mbmi, pre_lbd);
 }
 
+// Slow path holding the 36 KB BacpBlockData array out of the hot fast-path stack frame
+static NOINLINE void tip_build_inter_predictors_8x8_and_bigger_lbd_slow(
+    const AV2_COMMON *cm, MACROBLOCKD *xd, int plane, uint8_t *dst,
+    int dst_stride, const MV mv[2], int comp_bw, int comp_bh, int comp_pixel_x,
+    int comp_pixel_y, int ss_x, int ss_y, int mi_x, int mi_y, int bd,
+    int is_compound, BLOCK_SIZE unit_bsize, uint8_t use_bacp,
+    int do_ref_area_pad, ReferenceArea *ref_area, CONV_BUF_TYPE *tmp_conv_dst,
+    CalcSubpelParamsLbdFunc calc_subpel_params_func,
+    const struct buf_2d_lbd pre_lbd[2]) {
+  BacpBlockData bacp_block_data[2 * N_OF_OFFSETS];
+
+  for (int ref = 0; ref < 1 + is_compound; ++ref) {
+    const struct scale_factors *const sf = cm->tip_ref.ref_scale_factor[ref];
+    struct buf_2d *const pred_buf = &xd->plane[plane].pre[ref];
+
+    InterPredParams inter_pred_params;
+    av2_init_inter_params(&inter_pred_params, comp_bw, comp_bh, comp_pixel_y,
+                          comp_pixel_x, ss_x, ss_y, bd, 0, sf, pred_buf,
+                          cm->tip_interp_filter);
+
+    if (is_compound) {
+      inter_pred_params.comp_mode = UNIFORM_COMP;
+    }
+
+    inter_pred_params.border_data.enable_bacp = use_bacp;
+    inter_pred_params.border_data.bacp_block_data =
+        &bacp_block_data[0];  // Always point to the first ref
+    inter_pred_params.sb_type = unit_bsize;
+    if (is_compound) {
+      inter_pred_params.mask_comp.type = COMPOUND_AVERAGE;
+    }
+
+    inter_pred_params.conv_params = get_conv_params_no_round(
+        ref, plane, tmp_conv_dst, MAX_SB_SIZE, is_compound, bd);
+
+    set_tip_interp_weight_factor(cm, ref, &inter_pred_params);
+
+    if (do_ref_area_pad) {
+      inter_pred_params.use_ref_padding = 1;
+      inter_pred_params.ref_area = &ref_area[ref];
+    }
+
+    const MV mv_1_16th_pel =
+        plane ? xd->mv_refined[ref].as_mv : convert_mv_to_1_16th_pel(&mv[ref]);
+
+    av2_build_one_inter_predictor_lbd(dst, dst_stride, &mv_1_16th_pel,
+                                  &inter_pred_params, xd, mi_x, mi_y, ref,
+                                  &pre_lbd[ref], calc_subpel_params_func);
+  }
+}
+
 // The 8-bit twin of the function above: into the 8-bit view of the TIP frame, from the 8-bit views of
 // the two references (pre_lbd)
 static AVM_INLINE void tip_build_inter_predictors_8x8_and_bigger_lbd(
@@ -1151,46 +1202,11 @@ static AVM_INLINE void tip_build_inter_predictors_8x8_and_bigger_lbd(
     return;
   }
 
-  BacpBlockData bacp_block_data[2 * N_OF_OFFSETS];
-
-  for (int ref = 0; ref < 1 + is_compound; ++ref) {
-    const struct scale_factors *const sf = cm->tip_ref.ref_scale_factor[ref];
-    struct buf_2d *const pred_buf = &xd->plane[plane].pre[ref];
-
-    InterPredParams inter_pred_params;
-    av2_init_inter_params(&inter_pred_params, comp_bw, comp_bh, comp_pixel_y,
-                          comp_pixel_x, ss_x, ss_y, bd, 0, sf, pred_buf,
-                          cm->tip_interp_filter);
-
-    if (is_compound) {
-      inter_pred_params.comp_mode = UNIFORM_COMP;
-    }
-
-    inter_pred_params.border_data.enable_bacp = use_bacp;
-    inter_pred_params.border_data.bacp_block_data =
-        &bacp_block_data[0];  // Always point to the first ref
-    inter_pred_params.sb_type = unit_bsize;
-    if (is_compound) {
-      inter_pred_params.mask_comp.type = COMPOUND_AVERAGE;
-    }
-
-    inter_pred_params.conv_params = get_conv_params_no_round(
-        ref, plane, tmp_conv_dst, MAX_SB_SIZE, is_compound, bd);
-
-    set_tip_interp_weight_factor(cm, ref, &inter_pred_params);
-
-    if (do_ref_area_pad) {
-      inter_pred_params.use_ref_padding = 1;
-      inter_pred_params.ref_area = &ref_area[ref];
-    }
-
-    const MV mv_1_16th_pel =
-        plane ? xd->mv_refined[ref].as_mv : convert_mv_to_1_16th_pel(&mv[ref]);
-
-    av2_build_one_inter_predictor_lbd(dst, dst_buf->stride8, &mv_1_16th_pel,
-                                  &inter_pred_params, xd, mi_x, mi_y, ref,
-                                  &pre_lbd[ref], calc_subpel_params_func);
-  }
+  tip_build_inter_predictors_8x8_and_bigger_lbd_slow(
+      cm, xd, plane, dst, dst_buf->stride8, mv, comp_bw, comp_bh, comp_pixel_x,
+      comp_pixel_y, ss_x, ss_y, mi_x, mi_y, bd, is_compound, unit_bsize,
+      use_bacp, do_ref_area_pad, ref_area, tmp_conv_dst,
+      calc_subpel_params_func, pre_lbd);
 }
 
 static AVM_INLINE void tip_component_build_inter_predictors(

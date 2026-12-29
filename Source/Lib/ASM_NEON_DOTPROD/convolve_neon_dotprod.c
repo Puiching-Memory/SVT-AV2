@@ -633,6 +633,78 @@ extern void svt_convolve_2d_sr_8tap_dotprod_asm(const uint8_t* src, int src_stri
                                                 const uint8_t* perm_tbl);
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SVT_CONV_NOINLINE __attribute__((noinline))
+#define SVT_CONV_COLD __attribute__((noinline, cold))
+#else
+#define SVT_CONV_NOINLINE
+#define SVT_CONV_COLD
+#endif
+
+static inline void convolve_2d_sr_im_run_neon_dotprod(const uint8_t* src_ptr, int src_stride, uint8_t* dst,
+                                                      int dst_stride, int w, int h, int im_h, int im_stride,
+                                                      int x_filter_taps, int clamped_y_taps,
+                                                      const int16_t* x_filter_ptr, const int16_t* y_filter_ptr,
+                                                      int16_t* im_block) {
+    if (x_filter_taps <= 4) {
+        convolve_2d_sr_horiz_4tap_neon_dotprod(src_ptr + 2, src_stride, im_block, im_stride, w, im_h, x_filter_ptr);
+    } else {
+        convolve_2d_sr_horiz_8tap_neon_dotprod(src_ptr, src_stride, im_block, im_stride, w, im_h, x_filter_ptr);
+    }
+
+    const int16x8_t y_filter = vld1q_s16(y_filter_ptr);
+
+    if (clamped_y_taps <= 4) {
+        convolve_2d_sr_vert_4tap_neon(im_block, im_stride, dst, dst_stride, w, h, y_filter_ptr);
+    } else if (clamped_y_taps == 6) {
+        convolve_2d_sr_vert_6tap_neon(im_block, im_stride, dst, dst_stride, w, h, y_filter_ptr);
+    } else {
+        convolve_2d_sr_vert_8tap_neon(im_block, im_stride, dst, dst_stride, w, h, y_filter);
+    }
+}
+
+static SVT_CONV_NOINLINE void convolve_2d_sr_im_small_neon_dotprod(const uint8_t* src_ptr, int src_stride, uint8_t* dst,
+                                                                   int dst_stride, int w, int h, int im_h,
+                                                                   int im_stride, int x_filter_taps, int clamped_y_taps,
+                                                                   const int16_t* x_filter_ptr,
+                                                                   const int16_t* y_filter_ptr) {
+    DECLARE_ALIGNED(16, int16_t, im_block[(64 + SUBPEL_TAPS - 1) * 64]);
+    convolve_2d_sr_im_run_neon_dotprod(src_ptr,
+                                       src_stride,
+                                       dst,
+                                       dst_stride,
+                                       w,
+                                       h,
+                                       im_h,
+                                       im_stride,
+                                       x_filter_taps,
+                                       clamped_y_taps,
+                                       x_filter_ptr,
+                                       y_filter_ptr,
+                                       im_block);
+}
+
+static SVT_CONV_COLD void convolve_2d_sr_im_large_neon_dotprod(const uint8_t* src_ptr, int src_stride, uint8_t* dst,
+                                                               int dst_stride, int w, int h, int im_h, int im_stride,
+                                                               int x_filter_taps, int clamped_y_taps,
+                                                               const int16_t* x_filter_ptr,
+                                                               const int16_t* y_filter_ptr) {
+    DECLARE_ALIGNED(16, int16_t, im_block[(MAX_SB_SIZE + SUBPEL_TAPS - 1) * MAX_SB_SIZE]);
+    convolve_2d_sr_im_run_neon_dotprod(src_ptr,
+                                       src_stride,
+                                       dst,
+                                       dst_stride,
+                                       w,
+                                       h,
+                                       im_h,
+                                       im_stride,
+                                       x_filter_taps,
+                                       clamped_y_taps,
+                                       x_filter_ptr,
+                                       y_filter_ptr,
+                                       im_block);
+}
+
 void svt_av2_convolve_2d_sr_neon_dotprod(const uint8_t* src, int src_stride, uint8_t* dst, int dst_stride, int w, int h,
                                          const SV1_InterpFilterParams* filter_params_x,
                                          const SV1_InterpFilterParams* filter_params_y, const int subpel_x_qn,
@@ -694,21 +766,31 @@ void svt_av2_convolve_2d_sr_neon_dotprod(const uint8_t* src, int src_stride, uin
         return;
     }
 
-    DECLARE_ALIGNED(16, int16_t, im_block[(MAX_SB_SIZE + SUBPEL_TAPS - 1) * MAX_SB_SIZE]);
-
-    if (x_filter_taps <= 4) {
-        convolve_2d_sr_horiz_4tap_neon_dotprod(src_ptr + 2, src_stride, im_block, im_stride, w, im_h, x_filter_ptr);
+    if (w <= 64 && h <= 64) {
+        convolve_2d_sr_im_small_neon_dotprod(src_ptr,
+                                             src_stride,
+                                             dst,
+                                             dst_stride,
+                                             w,
+                                             h,
+                                             im_h,
+                                             im_stride,
+                                             x_filter_taps,
+                                             clamped_y_taps,
+                                             x_filter_ptr,
+                                             y_filter_ptr);
     } else {
-        convolve_2d_sr_horiz_8tap_neon_dotprod(src_ptr, src_stride, im_block, im_stride, w, im_h, x_filter_ptr);
-    }
-
-    const int16x8_t y_filter = vld1q_s16(y_filter_ptr);
-
-    if (clamped_y_taps <= 4) {
-        convolve_2d_sr_vert_4tap_neon(im_block, im_stride, dst, dst_stride, w, h, y_filter_ptr);
-    } else if (clamped_y_taps == 6) {
-        convolve_2d_sr_vert_6tap_neon(im_block, im_stride, dst, dst_stride, w, h, y_filter_ptr);
-    } else {
-        convolve_2d_sr_vert_8tap_neon(im_block, im_stride, dst, dst_stride, w, h, y_filter);
+        convolve_2d_sr_im_large_neon_dotprod(src_ptr,
+                                             src_stride,
+                                             dst,
+                                             dst_stride,
+                                             w,
+                                             h,
+                                             im_h,
+                                             im_stride,
+                                             x_filter_taps,
+                                             clamped_y_taps,
+                                             x_filter_ptr,
+                                             y_filter_ptr);
     }
 }
