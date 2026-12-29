@@ -43,6 +43,68 @@ cmake -S . -B build_pgo -DSVT_INTERNAL_PGO_GENERATE=OFF -DSVT_INTERNAL_PGO_USE=O
 cmake --build build_pgo --parallel 4 --target svtav2app
 ```
 
+### Cross-compiling on an x86_64 host (recommended: Clang 18 + LLD + Full-LTO + PGO)
+
+Because RK3588's Ubuntu 20.04 ships GCC 9.4.0 (`glibc 2.31`), cross-compiling a
+standalone `-static` ARM64 binary on a modern x86_64 host (Ubuntu 24.04) avoids
+`glibc` version mismatches and yields an **additional +4.0% to +6.1% zero-loss
+speedup** (100% byte-identical bitstreams) over native GCC 9.4 PGO+LTO, while
+slashing build time to seconds. Pass `-DSVT_AV2_LOCALIZE_SYMBOLS=OFF` so
+static LTO stays enabled for Clang and host `objcopy` is not invoked on ARM64
+archives.
+
+**Clang 18 + LLD + Full-LTO + PGO** (fastest overall; install `clang-18 lld-18
+llvm-18 gcc-aarch64-linux-gnu g++-aarch64-linux-gnu` plus
+`libclang-rt-18-dev:arm64` from Ubuntu Ports inside an `ubuntu:24.04`
+container):
+
+```sh
+cat > aarch64-clang18.cmake << 'EOF'
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_C_COMPILER /usr/bin/clang-18)
+set(CMAKE_CXX_COMPILER /usr/bin/clang++-18)
+set(CMAKE_ASM_COMPILER /usr/bin/clang-18)
+set(CMAKE_C_COMPILER_TARGET aarch64-linux-gnu)
+set(CMAKE_CXX_COMPILER_TARGET aarch64-linux-gnu)
+set(CMAKE_ASM_COMPILER_TARGET aarch64-linux-gnu)
+set(CMAKE_AR /usr/bin/llvm-ar-18)
+set(CMAKE_RANLIB /usr/bin/llvm-ranlib-18)
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld-18 -static")
+set(CMAKE_FIND_ROOT_PATH /usr/aarch64-linux-gnu)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+EOF
+
+# Stage 1 (on x86_64 host): build instrumented Full-LTO static ARM64 encoder
+cmake -G Ninja -S . -B build_clang18_pgo \
+    -DCMAKE_TOOLCHAIN_FILE=aarch64-clang18.cmake \
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+    -DSVT_AV2_LTO=OFF -DSVT_AV2_LOCALIZE_SYMBOLS=OFF \
+    -DSVT_AV2_PGO=ON -DSVT_INTERNAL_PGO_GENERATE=ON -DSVT_INTERNAL_PGO_USE=OFF \
+    -DSVT_AV2_PGO_DIR=/tmp/pgo-clang18 \
+    -DCMAKE_C_FLAGS="-flto" -DCMAKE_CXX_FLAGS="-flto" \
+    -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-18 -flto -static"
+cmake --build build_clang18_pgo --target svtav2app -j
+
+# On RK3588: run representative training clips across target presets
+#   LLVM_PROFILE_FILE="/tmp/pgo-clang18/svt-%p-%m.profraw" ./svtav2 ...
+# Copy /tmp/pgo-clang18/*.profraw back to the x86_64 host, merge, and rebuild:
+llvm-profdata-18 merge --sparse=true /tmp/pgo-clang18/*.profraw \
+    -o /tmp/pgo-clang18/default.profdata
+cmake -G Ninja -S . -B build_clang18_pgo \
+    -DSVT_INTERNAL_PGO_GENERATE=OFF -DSVT_INTERNAL_PGO_USE=ON
+cmake --build build_clang18_pgo --clean-first --target svtav2app -j
+```
+
+*(For a simpler no-container cross build on Ubuntu 24.04 using the host's
+`aarch64-linux-gnu-gcc-13`, swap the toolchain to `aarch64-linux-gnu-gcc-13` /
+`g++-13` / `gcc-ar-13` / `gcc-ranlib-13`, keep `-DSVT_AV2_LTO=ON
+-DSVT_AV2_LOCALIZE_SYMBOLS=OFF -DCMAKE_EXE_LINKER_FLAGS="-static"`, and copy
+the RK3588 `/tmp/pgo-gcc13` `.gcda` directory back to the identical path on the
+build host for Stage 2.)*
+
 Linux AArch64 builds automatically detect the 4+4 Cortex-A55/A76 topology via
 scheduler CPU capacities (CPUs 0–7 present with four cores ≥ 75% peak capacity).
 Picture analysis and motion estimation run across all 8 CPUs, while serial and
@@ -209,6 +271,34 @@ official `avmdec v1.0.0`.**
 | **M10** | **23.81** | 3.75× | +83.72% / +81.21% | **23.19** | 4.93× | +114.69% / +112.95% | 100% PASS |
 | **M11** | **27.95** | 4.41× | +110.26% / +113.00% | **27.61** | 5.87× | +142.48% / +144.06% | 100% PASS |
 | **M12** | **32.66** | 5.15× | +148.30% / +150.82% | **32.35** | 6.88× | +185.10% / +187.55% | 100% PASS |
+
+### Compiler comparison: native GCC 9.4 vs cross GCC 13.3 vs cross Clang 18.1.3
+
+Interleaved head-to-head benchmark on the live RK3588 (`nice -n 10`, 1280×720,
+100 frames, CRF 140) comparing native RK3588 GCC 9.4.0 PGO+LTO against x86_64
+cross-compiled `-static` binaries from GCC 13.3.0 and Clang 18.1.3 (LLD +
+Full-LTO). All 40 cross-compiled bitstreams were **100% byte-identical (`cmp`)**
+to native GCC 9.4, and all decoded cleanly with `avmdec v1.0.0` (0 errors):
+
+| Clip & Preset | GCC 9.4 PGO+LTO (native) | GCC 13.3 LTO (`-static`) | GCC 13.3 PGO+LTO (`-static`) | Clang 18 Full-LTO (`-static`) | **Clang 18 PGO+Full-LTO (`-static`)** | Clang 18 PGO vs GCC 9.4 PGO |
+|---|---:|---:|---:|---:|---:|---:|
+| `motion` **M5** | 6.531 fps | 6.548 fps | 6.833 fps | 6.649 fps | **6.891 fps** | **+5.5%** |
+| `motion` **M8** | 15.342 fps | 15.191 fps | 15.863 fps | 15.540 fps | **16.194 fps** | **+5.6%** |
+| `motion` **M10** | 24.581 fps | 24.605 fps | 25.783 fps | 25.616 fps | **25.960 fps** | **+5.6%** |
+| `motion` **M11** | 29.631 fps | 28.892 fps | 30.436 fps | 29.873 fps | **31.132 fps** | **+5.1%** |
+| `motion` **M12** | 34.742 fps | 34.237 fps | 36.229 fps | 34.917 fps | **36.857 fps** | **+6.1%** |
+| `detail` **M5** | 4.742 fps | 4.663 fps | 4.890 fps | 4.839 fps | **4.934 fps** | **+4.0%** |
+| `detail` **M8** | 13.739 fps | 13.600 fps | 14.081 fps | 13.739 fps | **14.379 fps** | **+4.7%** |
+| `detail` **M10** | 23.774 fps | 24.123 fps | 25.016 fps | 23.994 fps | **25.130 fps** | **+5.7%** |
+| `detail` **M11** | 28.680 fps | 28.154 fps | 29.380 fps | 28.408 fps | **30.060 fps** | **+4.8%** |
+| `detail` **M12** | 33.571 fps | 33.306 fps | 34.839 fps | 33.729 fps | **35.398 fps** | **+5.4%** |
+
+Additional Clang 18 PGO+Full-LTO points on the same board (`avmdec v1.0.0` OK):
+`M6` **7.89 / 5.62 fps**, `M7` **11.00 / 10.67 fps**, `M9` **21.46 / 20.55 fps**
+(`motion` / `detail`). Note that with Clang 18 PGO+Full-LTO, **both 720p
+sequences exceed 30 fps already at `M11`** (`31.13 / 30.06 fps`), and `M12`
+reaches **`36.86 / 35.40 fps`**. Clang 18 Full-LTO (`-flto`) also beat ThinLTO
+(`-flto=thin`) by +3.2% at M12 (`34.82` vs `33.72 fps`).
 
 ## Unit test verification
 
