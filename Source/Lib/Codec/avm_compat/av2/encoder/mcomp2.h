@@ -82,6 +82,8 @@ typedef struct {
  // Stores the entropy table needed to signal an mv. Includes the joint-mv cost
  // and the diff cost.
  const MvCosts *mv_costs;
+ int error_per_bit;
+ int sad_per_bit;
  MvSubpelPrecision pb_mv_precision;
  int is_adaptive_mvd;
  int is_ibc_cost;
@@ -819,6 +821,7 @@ static INLINE int av2_is_subpelmv_in_range(const SubpelMvLimits *mv_limits,
 //                        const FULLPEL_MOTION_SEARCH_PARAMS *fullms_params);
 static INLINE void init_mv_cost_params(MV_COST_PARAMS *mv_cost_params,
                                        const MvCosts *mv_costs,
+                                       int error_per_bit, int sad_per_bit,
                                        int is_adaptive_mvd, const MV *ref_mv,
                                        MvSubpelPrecision pb_mv_precision,
                                        const int is_ibc_cost) {
@@ -827,6 +830,8 @@ static INLINE void init_mv_cost_params(MV_COST_PARAMS *mv_cost_params,
   mv_cost_params->mv_cost_type = MV_COST_ENTROPY;
 
   mv_cost_params->mv_costs = mv_costs;
+  mv_cost_params->error_per_bit = error_per_bit;
+  mv_cost_params->sad_per_bit = sad_per_bit;
   mv_cost_params->pb_mv_precision = pb_mv_precision;
 
   mv_cost_params->is_adaptive_mvd = is_adaptive_mvd;

@@ -143,8 +143,9 @@ void av2_make_default_fullpel_ms_params(
   av2_set_mv_search_range(&ms_params->mv_limits, ref_mv, pb_mv_precision);
 
   // Mvcost params
-  init_mv_cost_params(&ms_params->mv_cost_params, x->mv_costs, is_adaptive_mvd,
-                      ref_mv, pb_mv_precision, is_ibc_cost);
+  init_mv_cost_params(&ms_params->mv_cost_params, x->mv_costs,
+                      x->svt_mv_errorperbit, x->svt_mv_sadperbit,
+                      is_adaptive_mvd, ref_mv, pb_mv_precision, is_ibc_cost);
 }
 
 void av2_make_default_subpel_ms_params(SUBPEL_MOTION_SEARCH_PARAMS *ms_params,
@@ -178,8 +179,9 @@ void av2_make_default_subpel_ms_params(SUBPEL_MOTION_SEARCH_PARAMS *ms_params,
                                  pb_mv_precision);
 
   // Mvcost params
-  init_mv_cost_params(&ms_params->mv_cost_params, x->mv_costs, is_adaptive_mvd,
-                      ref_mv, pb_mv_precision, is_ibc_cost);
+  init_mv_cost_params(&ms_params->mv_cost_params, x->mv_costs,
+                      x->svt_mv_errorperbit, x->svt_mv_sadperbit,
+                      is_adaptive_mvd, ref_mv, pb_mv_precision, is_ibc_cost);
 
   // Subpel variance params
   ms_params->var_params.vfp = svt_get_avm_vfp(bsize, cm->seq_params.bit_depth);//&cpi->fn_ptr[bsize];
@@ -737,7 +739,7 @@ static INLINE int mv_err_cost(const MV mv,
       return get_mv_cost_with_precision(
           mv, ref_mv, mv_cost_params->pb_mv_precision,
           mv_cost_params->is_adaptive_mvd, mv_cost_params->is_ibc_cost,
-          mv_costs, mv_costs->errorperbit,
+          mv_costs, mv_cost_params->error_per_bit,
           RDDIV_BITS + AV2_PROB_COST_SHIFT - RD_EPB_SHIFT +
               PIXEL_TRANSFORM_ERROR_SCALE);
 
@@ -772,7 +774,7 @@ static INLINE int mvsad_err_cost(const FULLPEL_MV mv,
 
   const MvCosts *mv_costs = mv_cost_params->mv_costs;
 
-  const int sad_per_bit = mv_costs->sadperbit;
+  const int sad_per_bit = mv_cost_params->sad_per_bit;
 
   const MV_COST_TYPE mv_cost_type = mv_cost_params->mv_cost_type;
 
@@ -4245,7 +4247,7 @@ int av2_pick_ref_bv(FULLPEL_MV *best_full_mv, int max_bvp_drl_bits,
     cur_ref_bv_cost =
         av2_get_ref_bv_rate_cost(
             0, cur_intrabc_drl_idx, max_bvp_drl_bits, x,
-            ref_bv_ms_params.mv_cost_params.mv_costs->errorperbit, ref_bv_cnt) +
+            ref_bv_ms_params.mv_cost_params.error_per_bit, ref_bv_cnt) +
         av2_get_mv_err_cost(&best_mv, &ref_bv_ms_params.mv_cost_params);
 
     if (cur_ref_bv_cost < best_ref_bv_cost) {
@@ -7632,7 +7634,7 @@ static void refine_translational_mv(
  const int mv_shift =
      (MV_PRECISION_ONE_EIGHTH_PEL - ms_params->mv_cost_params.pb_mv_precision);
  const SubpelMvLimits *mv_limits = &ms_params->mv_limits;
- const int error_per_bit = ms_params->mv_cost_params.mv_costs->errorperbit;
+ const int error_per_bit = ms_params->mv_cost_params.error_per_bit;
 
  // Load non-translational part of the warp model
  // This part will not be changed in the following loop,
@@ -7708,7 +7710,7 @@ static void refine_translational_mv_lbd(const AV2_COMMON *const cm, MACROBLOCKD 
 
     const int             mv_shift      = (MV_PRECISION_ONE_EIGHTH_PEL - ms_params->mv_cost_params.pb_mv_precision);
     const SubpelMvLimits *mv_limits     = &ms_params->mv_limits;
-    const int             error_per_bit = ms_params->mv_cost_params.mv_costs->errorperbit;
+    const int             error_per_bit = ms_params->mv_cost_params.error_per_bit;
 
     // Load non-translational part of the warp model
     // This part will not be changed in the following loop,
@@ -8205,7 +8207,7 @@ int av2_pick_warp_delta(const AV2_COMMON *const cm, MACROBLOCKD *xd,
 
   int num_neighbors = fast_decoupled_search ? 4 : 8;
   int num_mv_iterations = 1;
-  const int error_per_bit = ms_params->mv_cost_params.mv_costs->errorperbit;
+  const int error_per_bit = ms_params->mv_cost_params.error_per_bit;
   int step_size = 0;
   int max_coded_index = 0;
   get_warp_model_steps(mbmi, &step_size, &max_coded_index);
@@ -8517,7 +8519,7 @@ int av2_pick_warp_delta_lbd(const AV2_COMMON *const cm, MACROBLOCKD *xd, MB_MODE
 
     int       num_neighbors     = fast_decoupled_search ? 4 : 8;
     int       num_mv_iterations = 1;
-    const int error_per_bit     = ms_params->mv_cost_params.mv_costs->errorperbit;
+    const int error_per_bit     = ms_params->mv_cost_params.error_per_bit;
     int       step_size         = 0;
     int       max_coded_index   = 0;
     get_warp_model_steps(mbmi, &step_size, &max_coded_index);

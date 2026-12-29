@@ -3028,7 +3028,14 @@ static void av2_inject_jmvd_candidates(PictureControlSet* pcs, ModeDecisionConte
             MV_COST_PARAMS mv_cost_params;
             MV             ref_mv      = kZeroMv;
             MV             mv_dist_est = {.row = 4, .col = 4};
-            init_mv_cost_params(&mv_cost_params, x->mv_costs, 0, &ref_mv, cm->features.fr_mv_precision, 0);
+            init_mv_cost_params(&mv_cost_params,
+                                x->mv_costs,
+                                x->svt_mv_errorperbit,
+                                x->svt_mv_sadperbit,
+                                0,
+                                &ref_mv,
+                                cm->features.fr_mv_precision,
+                                0);
             int      mv_cost    = av2_get_mv_err_cost(&mv_dist_est, &mv_cost_params);
             uint32_t distortion = MAX(ctx->best_fp_mvp_dist[rf[0]], ctx->best_fp_mvp_dist[rf[1]]);
 
@@ -3315,7 +3322,14 @@ static void av2_inject_amvd_candidates(PictureControlSet* pcs, ModeDecisionConte
                 MV_COST_PARAMS mv_cost_params;
                 MV             ref_mv      = kZeroMv;
                 MV             mv_dist_est = {.row = 0, .col = 4};
-                init_mv_cost_params(&mv_cost_params, x->mv_costs, 1, &ref_mv, cm->features.fr_mv_precision, 0);
+                init_mv_cost_params(&mv_cost_params,
+                                    x->mv_costs,
+                                    x->svt_mv_errorperbit,
+                                    x->svt_mv_sadperbit,
+                                    1,
+                                    &ref_mv,
+                                    cm->features.fr_mv_precision,
+                                    0);
                 int      mv_cost    = av2_get_mv_err_cost(&mv_dist_est, &mv_cost_params);
                 uint32_t distortion = ctx->best_fp_mvp_dist[rf[0]];
 
@@ -3415,7 +3429,14 @@ static void av2_inject_amvd_candidates(PictureControlSet* pcs, ModeDecisionConte
                 MV_COST_PARAMS mv_cost_params;
                 MV             ref_mv      = kZeroMv;
                 MV             mv_dist_est = {.row = 0, .col = 4};
-                init_mv_cost_params(&mv_cost_params, x->mv_costs, 1, &ref_mv, cm->features.fr_mv_precision, 0);
+                init_mv_cost_params(&mv_cost_params,
+                                    x->mv_costs,
+                                    x->svt_mv_errorperbit,
+                                    x->svt_mv_sadperbit,
+                                    1,
+                                    &ref_mv,
+                                    cm->features.fr_mv_precision,
+                                    0);
                 int      mv_cost    = av2_get_mv_err_cost(&mv_dist_est, &mv_cost_params);
                 uint32_t distortion = MAX(ctx->best_fp_mvp_dist[rf[0]], ctx->best_fp_mvp_dist[rf[1]]);
 
@@ -3541,7 +3562,14 @@ static void av2_inject_amvd_candidates(PictureControlSet* pcs, ModeDecisionConte
                 MV_COST_PARAMS mv_cost_params;
                 MV             ref_mv      = kZeroMv;
                 MV             mv_dist_est = {.row = 0, .col = 4};
-                init_mv_cost_params(&mv_cost_params, x->mv_costs, 1, &ref_mv, cm->features.fr_mv_precision, 0);
+                init_mv_cost_params(&mv_cost_params,
+                                    x->mv_costs,
+                                    x->svt_mv_errorperbit,
+                                    x->svt_mv_sadperbit,
+                                    1,
+                                    &ref_mv,
+                                    cm->features.fr_mv_precision,
+                                    0);
                 int      mv_cost    = av2_get_mv_err_cost(&mv_dist_est, &mv_cost_params);
                 uint32_t distortion = MAX(ctx->best_fp_mvp_dist[rf[0]], ctx->best_fp_mvp_dist[rf[1]]);
                 joint_gated         = distortion < (uint32_t)mv_cost * ctx->jmvd_ctrls.dist_vs_mvd_th ||
@@ -5393,6 +5421,8 @@ static int ibc_pick_ref_bv(ModeDecisionContext* ctx, const AV2_COMMON* av2cm, MA
     memcpy(&ms_params.mv_limits, &ibc_ctx->mv_limits, sizeof(ms_params.mv_limits));
     init_mv_cost_params(&ms_params.mv_cost_params,
                         &ctx->md_rate_est_ctx->mv_costs,
+                        av2x->svt_mv_errorperbit,
+                        av2x->svt_mv_sadperbit,
                         0 /*is_adaptive_mvd*/,
                         dv_ref_mv,
                         MV_PRECISION_ONE_PEL,
@@ -5448,6 +5478,8 @@ static int ibc_pick_subpel_candidate(ModeDecisionContext* ctx, const AV2_COMMON*
     ms_params.mv_limits  = zone;
     init_mv_cost_params(&ms_params.mv_cost_params,
                         &ctx->md_rate_est_ctx->mv_costs,
+                        av2x->svt_mv_errorperbit,
+                        av2x->svt_mv_sadperbit,
                         0 /*is_adaptive_mvd*/,
                         dv_ref_mv,
                         MV_PRECISION_QTR_PEL,
@@ -5843,6 +5875,8 @@ static void intra_bc_search(PictureControlSet* pcs, ModeDecisionContext* ctx, Bl
             av2_set_mv_search_range(&ms.mv_limits, &dv_ref_mv, MV_PRECISION_ONE_PEL);
             init_mv_cost_params(&ms.mv_cost_params,
                                 av2x->mv_costs,
+                                av2x->svt_mv_errorperbit,
+                                av2x->svt_mv_sadperbit,
                                 0 /*is_adaptive_mvd*/,
                                 &dv_ref_mv,
                                 MV_PRECISION_ONE_PEL,
@@ -6675,11 +6709,6 @@ uint32_t svt_aom_product_full_mode_decision(PictureControlSet* pcs, ModeDecision
             MB_MODE_INFO* const     mbmi           = &blk_ptr->mbmi;
             MB_MODE_INFO_EXT_FRAME* mbmi_ext_frame = &blk_ptr->mbmi_ext_frame;
 
-            memset(mbmi_ext_frame->ref_mv_stack[0], 0, sizeof(mbmi_ext_frame->ref_mv_stack[0]));
-            memset(mbmi_ext_frame->ref_mv_stack[1], 0, sizeof(mbmi_ext_frame->ref_mv_stack[1]));
-            mbmi_ext_frame->ref_mv_count[0] = 0;
-            mbmi_ext_frame->ref_mv_count[1] = 0;
-
             const MV_REFERENCE_FRAME rf[2]          = {mbmi->ref_frame[0], mbmi->ref_frame[1]};
             const int8_t             ref_frame_type = av2_ref_frame_type(rf);
             mbmi_ext_frame->mode_context            = mbmi->skip_mode ? 0 : ctx->mode_context[ref_frame_type];
@@ -6697,21 +6726,24 @@ uint32_t svt_aom_product_full_mode_decision(PictureControlSet* pcs, ModeDecision
                        xd->ref_mv_stack[ref_frame_type],
                        sizeof(mbmi_ext_frame->ref_mv_stack[0]));
                 mbmi_ext_frame->ref_mv_count[0] = xd->ref_mv_count[ref_frame_type];
+                memset(mbmi_ext_frame->ref_mv_stack[1], 0, sizeof(mbmi_ext_frame->ref_mv_stack[1]));
+                mbmi_ext_frame->ref_mv_count[1] = 0;
             }
 
             if (is_intrabc_block(mbmi, xd->tree_type)) {
                 mbmi_ext_frame->ref_mv_stack[0][0].this_mv = mbmi->ref_bv;
             }
 
-            for (int warp_idx = 0; warp_idx < MAX_WARP_REF_CANDIDATES; ++warp_idx) {
-                mbmi_ext_frame->warp_param_stack[warp_idx].wm_params = default_warp_params;
-                mbmi_ext_frame->warp_param_stack[warp_idx].proj_type = PROJ_DEFAULT;
-            }
             // The warp reference lists exist for the single inter references only (not for compound, intra or TIP)
             if (ref_frame_type >= 0 && ref_frame_type < INTER_REFS_PER_FRAME) {
                 memcpy(mbmi_ext_frame->warp_param_stack,
                        xd->warp_param_stack[ref_frame_type],
                        sizeof(mbmi_ext_frame->warp_param_stack));
+            } else {
+                for (int warp_idx = 0; warp_idx < MAX_WARP_REF_CANDIDATES; ++warp_idx) {
+                    mbmi_ext_frame->warp_param_stack[warp_idx].wm_params = default_warp_params;
+                    mbmi_ext_frame->warp_param_stack[warp_idx].proj_type = PROJ_DEFAULT;
+                }
             }
         }
     }

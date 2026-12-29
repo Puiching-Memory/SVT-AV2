@@ -150,6 +150,24 @@ with `-DSVT_AV2_DOTPROD_ASM=OFF -DENABLE_ARM_CRC32=OFF`.
      for power-of-2 widths `<= 128`, trims horizontal work in `avm_upsampled_pred_c`
      to active vertical taps (`height + 1/3/5/7`), and vectorizes
      `avm_comp_avg_upsampled_pred_c` with `vrhaddq_u8`/`vrhadd_u8`.
+   - **Zero-copy read-only rate tables & `FRAME_CONTEXT` sharing** (Memory-Wall
+     Phase 1 — `block.h`, `mcomp2.h`, `mcomp2.c`, `product_coding_loop.c`,
+     `enc_dec_process.c`, `coding_loop.c`, `enc_mode_config.c`, `mode_decision.c`,
+     `tx_search.c`):
+     - Moves the two per-block mutable search scalars (`errorperbit`, `sadperbit`,
+       8 B) off the 3.50 MB `MvCosts` struct onto `MACROBLOCK` / `MV_COST_PARAMS`,
+       making the entire 3.84 MB `pcs->md_rate_est_ctx` strictly read-only when
+       `!pcs->cdf_ctrl.enabled` (all 720p/1080p frames on M5–M12) and eliminating
+       **3.84 MB × 4 workers = 30.7 MB/frame** of redundant `svt_memcpy_neon`
+       read+write DRAM traffic.
+     - Skips allocating `pcs->ec_ctx_array` (8.2 MB) and per-SB 34.2 KB
+       `FRAME_CONTEXT` copies when `!pcs->cdf_ctrl.enabled`, wiring `xd->tile_ctx`
+       directly to one shared L2-resident `&pcs->md_frame_context` (eliminating
+       another **16.4 MB/frame** of DRAM traffic).
+     - Evaluates `svt_skip_rot` in `search_cctx_type` (`tx_search.c`) before
+       scratch copies (eliminating 10 `memcpy`s on skipped chroma blocks and 8
+       `memcpy`s on `CCTX_NONE` winners) and drops dead double-write `memset`/init
+       loops in `md_encode_block` (`mode_decision.c`).
 3. **Pipeline concurrency**:
    - Signals `frame_context_updated` early and enables opportunistic non-blocking
      `tip_first` scheduling (`pic_demux_results.h`, `rest_process.c`,
@@ -341,6 +359,41 @@ and the 8-bit inter-prediction fast paths (16/16 `cmp`-identical bitstreams,
 On an idle RK3588, Clang 18 PGO+Full-LTO `v2` achieves **`32.31 / 31.78 fps` at
 `M11`** and **`38.65 / 37.70 fps` at `M12`** (`motion` / `detail`), beating
 native GCC 9.4 PGO+LTO by **+3.0% to +8.0%** while remaining 100% byte-exact.
+
+### Clean idle RK3588 benchmark: Memory-Wall Phase 1 (Zero-Copy Rate Tables & `FRAME_CONTEXT`)
+
+Interleaved clean idle A/B on RK3588 (`54.5–56.4 °C`, 1280×720, 100 frames,
+CRF 140) comparing Clang 18.1.3 PGO+Full-LTO before (`v2-pgo`) and after
+Phase 1 zero-copy (`p1b-pgo`), eliminating ~47.1 MB/frame of redundant DRAM
+read+write copies. **16/16 M5–M12 bitstreams + M3 adaptive-CDF bitstream are
+100% byte-identical (`cmp`)**, and **16/16 decode cleanly with `avmdec v1.0.0`**:
+
+| Clip & Preset | Native GCC 9.4 PGO (idle) | Clang 18 PGO `v2` (idle) | **Clang 18 PGO `p1b` (idle)** | `p1b` vs `v2` | `p1b` vs GCC 9.4 PGO |
+|---|---:|---:|---:|---:|---:|
+| `motion` **M5** | 6.712 fps | 7.159 fps | **7.258 fps** | **+1.38%** | **+8.1%** |
+| `motion` **M6** | — | 8.362 fps | **8.439 fps** | +0.92% | — |
+| `motion` **M7** | — | 12.000 fps | **11.985 fps** | −0.13% | — |
+| `motion` **M8** | 16.151 fps | 17.075 fps | **17.333 fps** | **+1.51%** | **+7.3%** |
+| `motion` **M9** | — | 23.172 fps | **23.333 fps** | +0.69% | — |
+| `motion` **M10** | 26.054 fps | 27.160 fps | **28.503 fps** | **+4.94%** | **+9.4%** |
+| `motion` **M11** | 31.383 fps | 32.783 fps | **34.170 fps** | **+4.23%** | **+8.9%** |
+| `motion` **M12** | 35.776 fps | 37.984 fps | **42.203 fps** | **+11.11%** | **+18.0%** |
+| `detail` **M5** | 4.945 fps | 5.208 fps | **5.244 fps** | +0.69% | **+6.0%** |
+| `detail` **M6** | — | 5.972 fps | **6.009 fps** | +0.62% | — |
+| `detail` **M7** | — | 11.508 fps | **11.556 fps** | +0.42% | — |
+| `detail` **M8** | 14.329 fps | 15.319 fps | **15.273 fps** | −0.30% | **+6.6%** |
+| `detail` **M9** | — | 22.116 fps | **22.179 fps** | +0.28% | — |
+| `detail` **M10** | 25.130 fps | 26.336 fps | **27.687 fps** | **+5.13%** | **+10.2%** |
+| `detail` **M11** | 29.937 fps | 31.787 fps | **32.763 fps** | **+3.07%** | **+9.4%** |
+| `detail` **M12** | 35.477 fps | 37.077 fps | **41.001 fps** | **+10.58%** | **+15.6%** |
+
+Clean idle ARMv8 PMUv3 hardware counters (`motion_720p`):
+- **M11 (100f)**: CPU cycles `25.88G -> 24.25G` (**−6.3%**), IPC `1.559 -> 1.611`,
+  `STALL_BACKEND` `41.15% -> 39.35%`, `L1D_REFILL_RD` `6.95 -> 6.00 MPKI` (**−13.7%**),
+  `L2D_REFILL` `4.53 -> 4.19 MPKI` (**−7.5%**), DRAM reads (`LL_CACHE_MISS_RD`)
+  `2.80 -> 2.21 MPKI` (**−21.1%**).
+- **M5 (40f)**: CPU cycles `55.47G -> 54.55G` (**−1.7%**), IPC `1.748 -> 1.760`,
+  `STALL_BACKEND` `35.25% -> 34.85%`, DRAM reads `1.73 -> 1.54 MPKI` (**−11.0%**).
 
 ## Unit test verification
 

@@ -3133,9 +3133,58 @@ static void search_cctx_type(const AV2_COMMON *cm /*const AV2_COMP *cpi*/, MACRO
 
   int rate_cost[2] = { 0, 0 };
 
-  // The buffer used to swap dqcoeff in macroblockd_plane so we can keep dqcoeff
-  // of the best tx_type. best_dqcoeff are initialized as those dqcoeffs
-  // obtained earlier with CCTX_NONE
+  // CCTX search optimization using rho. Compute before any scratch buffer copies
+  // so skipped blocks avoid all 10 memcpy calls while leaving coeff/qcoeff/dqcoeff
+  // intact in place.
+  bool svt_skip_rot = false;
+  int svt_rot_sign = 0;  // 1: positive angles only, -1: negative angles only
+  if (x->svt_cctx_rot_rho_th || x->svt_cctx_rot_sign_only) {
+    const tran_low_t *const c1 = p_c1->coeff + BLOCK_OFFSET(block);
+    const tran_low_t *const c2 = p_c2->coeff + BLOCK_OFFSET(block);
+    int64_t s11 = 0, s22 = 0, s12 = 0;
+    for (int i = 0; i < max_eob; i++) {
+      s11 += (int64_t)c1[i] * c1[i];
+      s22 += (int64_t)c2[i] * c2[i];
+      s12 += (int64_t)c1[i] * c2[i];
+    }
+    const double th = x->svt_cctx_rot_rho_th;
+    svt_skip_rot =
+        (double)s12 * s12 * 10000.0 < th * th * (double)s11 * (double)s22;
+    if (x->svt_cctx_rot_sign_only && s12) svt_rot_sign = s12 > 0 ? 1 : -1;
+  }
+
+  //   buffers  - p_c1/p_c2->qcoeff and ->dqcoeff must still be the candidate's
+  // below is excluded by the caller's own capture gate, and recon_intra() un-rotates in place, which
+  const int svt_hand_over =
+      p_c1->qcoeff == x->svt_cctx_reuse_qcoeff[0] &&
+      p_c2->qcoeff == x->svt_cctx_reuse_qcoeff[1] &&
+      p_c1->dqcoeff == x->svt_cctx_reuse_dqcoeff[0] &&
+      p_c2->dqcoeff == x->svt_cctx_reuse_dqcoeff[1];
+
+  if (svt_skip_rot) {
+    assert(best_rd != INT64_MAX);
+    best_rd_stats->skip_txfm = (best_eob_c1 == 0 && best_eob_c2 == 0);
+    update_cctx_array(xd, blk_row, blk_col, 0, 0, TX_4X4, CCTX_NONE);
+    p_c1->txb_entropy_ctx[block] = 0;
+    p_c2->txb_entropy_ctx[block] = 0;
+    p_c1->eobs[block] = best_eob_c1;
+    p_c2->eobs[block] = best_eob_c2;
+    if (svt_hand_over) {
+      x->svt_cctx_reuse_valid = 1;
+      x->svt_cctx_reuse_block = block;
+      x->svt_cctx_reuse_tx_size = tx_size;
+      x->svt_cctx_reuse_trellised = !skip_trellis;
+      x->svt_cctx_reuse_rate[0] = cctx_none_rate[0];
+      x->svt_cctx_reuse_rate[1] = cctx_none_rate[1];
+    }
+    recon_intra(cm, x, AVM_PLANE_V, block, blk_row, blk_col, plane_bsize,
+                tx_size, &txb_ctx_uv[1], skip_trellis, tx_type, 0,
+                &rate_cost[1], AVMMAX(best_eob_c1, best_eob_c2));
+    return;
+  }
+
+  // Keep best_dqcoeff / best_qcoeff pointing at the original CCTX_NONE buffers
+  // and run trials in the scratch buffers so CCTX_NONE winners need 0 copies.
   const int max_sb_square_y = 1 << num_pels_log2_lookup[cm->sb_size];
   const int max_sb_square_uv =
       max_sb_square_y >>
@@ -3150,41 +3199,27 @@ static void search_cctx_type(const AV2_COMMON *cm /*const AV2_COMP *cpi*/, MACRO
       svt_dq_scratch
           ? x->svt_cctx_scratch_dqcoeff[1]
           : svt_aom_memalign(32, max_sb_square_uv * sizeof(tran_low_t));
-  memcpy(this_dqcoeff_c1 + BLOCK_OFFSET(block),
-         p_c1->dqcoeff + BLOCK_OFFSET(block), sizeof(tran_low_t) * max_eob);
-  memcpy(this_dqcoeff_c2 + BLOCK_OFFSET(block),
-         p_c2->dqcoeff + BLOCK_OFFSET(block), sizeof(tran_low_t) * max_eob);
   tran_low_t *orig_dqcoeff_c1 = p_c1->dqcoeff;
   tran_low_t *orig_dqcoeff_c2 = p_c2->dqcoeff;
-  tran_low_t *best_dqcoeff_c1 = this_dqcoeff_c1;
-  tran_low_t *best_dqcoeff_c2 = this_dqcoeff_c2;
+  tran_low_t *best_dqcoeff_c1 = orig_dqcoeff_c1;
+  tran_low_t *best_dqcoeff_c2 = orig_dqcoeff_c2;
+  p_c1->dqcoeff = this_dqcoeff_c1;
+  p_c2->dqcoeff = this_dqcoeff_c2;
 
-  //
-  //   buffers  - p_c1/p_c2->qcoeff and ->dqcoeff must still be the candidate's
-  // below is excluded by the caller's own capture gate, and recon_intra() un-rotates in place, which
-  const int svt_hand_over =
-      p_c1->qcoeff == x->svt_cctx_reuse_qcoeff[0] &&
-      p_c2->qcoeff == x->svt_cctx_reuse_qcoeff[1] &&
-      p_c1->dqcoeff == x->svt_cctx_reuse_dqcoeff[0] &&
-      p_c2->dqcoeff == x->svt_cctx_reuse_dqcoeff[1];
   tran_low_t *this_qcoeff_c1 = NULL;
   tran_low_t *this_qcoeff_c2 = NULL;
   tran_low_t *orig_qcoeff_c1 = p_c1->qcoeff;
   tran_low_t *orig_qcoeff_c2 = p_c2->qcoeff;
-  tran_low_t *best_qcoeff_c1 = NULL;
-  tran_low_t *best_qcoeff_c2 = NULL;
+  tran_low_t *best_qcoeff_c1 = orig_qcoeff_c1;
+  tran_low_t *best_qcoeff_c2 = orig_qcoeff_c2;
   uint16_t svt_best_bob[2] = { p_c1->bobs[block], p_c2->bobs[block] };
   int svt_best_rate[2] = { cctx_none_rate[0], cctx_none_rate[1] };
   if (svt_hand_over) {
     assert(max_sb_square_uv <= x->svt_cctx_scratch_qcoeff_cap);
     this_qcoeff_c1 = x->svt_cctx_scratch_qcoeff[0];
     this_qcoeff_c2 = x->svt_cctx_scratch_qcoeff[1];
-    memcpy(this_qcoeff_c1 + BLOCK_OFFSET(block),
-           p_c1->qcoeff + BLOCK_OFFSET(block), sizeof(tran_low_t) * max_eob);
-    memcpy(this_qcoeff_c2 + BLOCK_OFFSET(block),
-           p_c2->qcoeff + BLOCK_OFFSET(block), sizeof(tran_low_t) * max_eob);
-    best_qcoeff_c1 = this_qcoeff_c1;
-    best_qcoeff_c2 = this_qcoeff_c2;
+    p_c1->qcoeff = this_qcoeff_c1;
+    p_c2->qcoeff = this_qcoeff_c2;
   }
 
   uint16_t *eobs_ptr_c1 = x->plane[AVM_PLANE_U].eobs;
@@ -3201,23 +3236,10 @@ static void search_cctx_type(const AV2_COMMON *cm /*const AV2_COMP *cpi*/, MACRO
   memcpy(orig_coeff_c2, p_c2->coeff + BLOCK_OFFSET(block),
          sizeof(tran_low_t) * max_eob);
 
-  // CCTX search optimization using rho. rho is the normalized correlation of the U and V coefficients.
-  bool svt_skip_rot = false;
-  int svt_rot_sign = 0;  // 1: positive angles only, -1: negative angles only
-  if (x->svt_cctx_rot_rho_th || x->svt_cctx_rot_sign_only) {
-    int64_t s11 = 0, s22 = 0, s12 = 0;
-    for (int i = 0; i < max_eob; i++) {
-      s11 += (int64_t)orig_coeff_c1[i] * orig_coeff_c1[i];
-      s22 += (int64_t)orig_coeff_c2[i] * orig_coeff_c2[i];
-      s12 += (int64_t)orig_coeff_c1[i] * orig_coeff_c2[i];
-    }
-    const double th = x->svt_cctx_rot_rho_th;
-    svt_skip_rot = (double)s12 * s12 * 10000.0 < th * th * (double)s11 * (double)s22;
-    if (x->svt_cctx_rot_sign_only && s12) svt_rot_sign = s12 > 0 ? 1 : -1;
-  }
+  const CctxType last_cctx =
+      (svt_rot_sign > 0) ? (CctxType)(CCTX_MINUS45 - 1) : (CctxType)(CCTX_TYPES - 1);
   // Iterate through all transform type candidates.
   for (CctxType cctx_type = CCTX_START; cctx_type < CCTX_TYPES; ++cctx_type) {
-    if (svt_skip_rot) break;
     if (svt_rot_sign && (cctx_type >= CCTX_MINUS45) != (svt_rot_sign < 0)) continue;
     RD_STATS this_rd_stats;
     av2_invalid_rd_stats(&this_rd_stats);
@@ -3261,8 +3283,8 @@ static void search_cctx_type(const AV2_COMMON *cm /*const AV2_COMP *cpi*/, MACRO
       }
     }
 
-    // Recover the original transform coefficients
-    if (cctx_type < CCTX_TYPES - 1) {
+    // Recover the original transform coefficients only if another angle remains
+    if (cctx_type < last_cctx) {
       memcpy(p_c1->coeff + BLOCK_OFFSET(block), orig_coeff_c1,
              sizeof(tran_low_t) * max_eob);
       memcpy(p_c2->coeff + BLOCK_OFFSET(block), orig_coeff_c2,

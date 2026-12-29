@@ -871,6 +871,10 @@ typedef struct macroblock {
     //! The rate needed to encode a new motion vector to the bitstream and some
     //! multipliers for motion search.
     MvCosts* mv_costs; //MvCosts mv_costs;
+    // Per-block MV search multipliers kept on MACROBLOCK so the 3.5 MB MvCosts
+    // table in pcs->md_rate_est_ctx stays strictly read-only and shared across workers.
+    int svt_mv_errorperbit;
+    int svt_mv_sadperbit;
 
     //! The rate needed to encode a new block vector to the bitstream and some
     //! multipliers for motion search.

@@ -7492,12 +7492,12 @@ void svt_aom_sig_deriv_mode_decision_config_default(SequenceControlSet* scs, Pic
     set_cdf_controls(pcs, update_cdf_level);
 
     pcs->pri_ref_search = enc_mode <= ENC_M3 ? 1 : 0;
-    //if (pcs->cdf_ctrl.enabled) { xd->tile_ctx is wired to ec_ctx_array unconditionally
-    const uint16_t picture_sb_w = ppcs->picture_sb_width;
-    const uint16_t picture_sb_h = ppcs->picture_sb_height;
-    const uint16_t all_sb       = picture_sb_w * picture_sb_h;
-    rtime_alloc_ec_ctx_array(pcs, all_sb);
-    //}
+    if (pcs->cdf_ctrl.enabled) {
+        const uint16_t picture_sb_w = ppcs->picture_sb_width;
+        const uint16_t picture_sb_h = ppcs->picture_sb_height;
+        const uint16_t all_sb       = picture_sb_w * picture_sb_h;
+        rtime_alloc_ec_ctx_array(pcs, all_sb);
+    }
 
     FrameHeader* frm_hdr = &ppcs->frm_hdr;
 
@@ -7909,12 +7909,12 @@ void svt_aom_sig_deriv_mode_decision_config_rtc(SequenceControlSet* scs, Picture
     set_cdf_controls(pcs, update_cdf_level);
 
     pcs->pri_ref_search = 0;
-    //if (pcs->cdf_ctrl.enabled) { xd->tile_ctx is wired to ec_ctx_array unconditionally
-    const uint16_t picture_sb_w = ppcs->picture_sb_width;
-    const uint16_t picture_sb_h = ppcs->picture_sb_height;
-    const uint16_t all_sb       = picture_sb_w * picture_sb_h;
-    rtime_alloc_ec_ctx_array(pcs, all_sb);
-    //}
+    if (pcs->cdf_ctrl.enabled) {
+        const uint16_t picture_sb_w = ppcs->picture_sb_width;
+        const uint16_t picture_sb_h = ppcs->picture_sb_height;
+        const uint16_t all_sb       = picture_sb_w * picture_sb_h;
+        rtime_alloc_ec_ctx_array(pcs, all_sb);
+    }
 
     FrameHeader* frm_hdr = &ppcs->frm_hdr;
     // Set Warped Motion level and enabled flag
@@ -8147,12 +8147,12 @@ void svt_aom_sig_deriv_mode_decision_config_allintra(SequenceControlSet* scs, Pi
     set_cdf_controls(pcs, update_cdf_level);
 
     pcs->pri_ref_search = 0;
-    //if (pcs->cdf_ctrl.enabled) { xd->tile_ctx is wired to ec_ctx_array unconditionally
-    const uint16_t picture_sb_w = ppcs->picture_sb_width;
-    const uint16_t picture_sb_h = ppcs->picture_sb_height;
-    const uint16_t all_sb       = picture_sb_w * picture_sb_h;
-    rtime_alloc_ec_ctx_array(pcs, all_sb);
-    //}
+    if (pcs->cdf_ctrl.enabled) {
+        const uint16_t picture_sb_w = ppcs->picture_sb_width;
+        const uint16_t picture_sb_h = ppcs->picture_sb_height;
+        const uint16_t all_sb       = picture_sb_w * picture_sb_h;
+        rtime_alloc_ec_ctx_array(pcs, all_sb);
+    }
 
     pcs->wm_level = 0;
 

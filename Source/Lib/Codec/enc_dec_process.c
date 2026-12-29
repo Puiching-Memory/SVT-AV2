@@ -1554,7 +1554,7 @@ static void assign_ep_neighbor_arrays(PictureControlSet* pcs, EncDecContext* ed_
     const int            mi_row = md_ctx->sb_origin_y >> MI_SIZE_LOG2;
     const uint16_t       tile_i = ed_ctx->tile_index;
 
-    xd->tile_ctx = &pcs->ec_ctx_array[sb_index];
+    xd->tile_ctx = pcs->cdf_ctrl.enabled ? &pcs->ec_ctx_array[sb_index] : &pcs->md_frame_context;
 
     xd->above_partition_context[/*plane*/ 0] = (PARTITION_CONTEXT*)pcs->ep_partition_context_na[tile_i]->top_array;
     xd->left_partition_context[/*plane*/ 0]  = (PARTITION_CONTEXT*)(pcs->ep_partition_context_na[tile_i]->left_array) +
@@ -1693,29 +1693,37 @@ SvtErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                 return return_error;
             }
         } else {
-            // Initialize non-adaptive rate costs once per (worker, frame) by copying from the
-            // frame tables already built in md_config_process (init_frame_rate_tables).
-            if (!pcs->cdf_ctrl.update_se && ed_ctx->last_rate_est_se_gen != pcs->rate_est_gen) {
-                svt_memcpy(&ed_ctx->md_ctx->rate_est_table->mode_costs,
-                           &pcs->md_rate_est_ctx->mode_costs,
-                           sizeof(pcs->md_rate_est_ctx->mode_costs));
-                if (pcs->slice_type != I_SLICE) {
-                    svt_memcpy(&ed_ctx->md_ctx->rate_est_table->mv_costs,
-                               &pcs->md_rate_est_ctx->mv_costs,
-                               sizeof(pcs->md_rate_est_ctx->mv_costs));
+            // Initialize non-adaptive rate costs once per (worker, frame).
+            // When per-SB CDF adaptation is disabled (!pcs->cdf_ctrl.enabled), the entire
+            // 3.84 MB pcs->md_rate_est_ctx (mode_costs + 3.50 MB mv_costs + dv_costs + coeff_costs)
+            // is strictly read-only (per-block errorperbit/sadperbit live on MACROBLOCK), so
+            // workers share pcs->md_rate_est_ctx directly with zero bytes copied.
+            if (!pcs->cdf_ctrl.enabled) {
+                ed_ctx->last_rate_est_se_gen   = 0;
+                ed_ctx->last_rate_est_coef_gen = 0;
+            } else {
+                if (!pcs->cdf_ctrl.update_se && ed_ctx->last_rate_est_se_gen != pcs->rate_est_gen) {
+                    svt_memcpy(&ed_ctx->md_ctx->rate_est_table->mode_costs,
+                               &pcs->md_rate_est_ctx->mode_costs,
+                               sizeof(pcs->md_rate_est_ctx->mode_costs));
+                    if (pcs->slice_type != I_SLICE) {
+                        svt_memcpy(&ed_ctx->md_ctx->rate_est_table->mv_costs,
+                                   &pcs->md_rate_est_ctx->mv_costs,
+                                   sizeof(pcs->md_rate_est_ctx->mv_costs));
+                    }
+                    if (ppcs->av2_cm->features.allow_intrabc) {
+                        svt_memcpy(&ed_ctx->md_ctx->rate_est_table->dv_costs,
+                                   &pcs->md_rate_est_ctx->dv_costs,
+                                   sizeof(pcs->md_rate_est_ctx->dv_costs));
+                    }
+                    ed_ctx->last_rate_est_se_gen = pcs->rate_est_gen;
                 }
-                if (ppcs->av2_cm->features.allow_intrabc) {
-                    svt_memcpy(&ed_ctx->md_ctx->rate_est_table->dv_costs,
-                               &pcs->md_rate_est_ctx->dv_costs,
-                               sizeof(pcs->md_rate_est_ctx->dv_costs));
+                if (!pcs->cdf_ctrl.update_coef && ed_ctx->last_rate_est_coef_gen != pcs->rate_est_gen) {
+                    svt_memcpy(&ed_ctx->md_ctx->rate_est_table->coeff_costs,
+                               &pcs->md_rate_est_ctx->coeff_costs,
+                               sizeof(pcs->md_rate_est_ctx->coeff_costs));
+                    ed_ctx->last_rate_est_coef_gen = pcs->rate_est_gen;
                 }
-                ed_ctx->last_rate_est_se_gen = pcs->rate_est_gen;
-            }
-            if (!pcs->cdf_ctrl.update_coef && ed_ctx->last_rate_est_coef_gen != pcs->rate_est_gen) {
-                svt_memcpy(&ed_ctx->md_ctx->rate_est_table->coeff_costs,
-                           &pcs->md_rate_est_ctx->coeff_costs,
-                           sizeof(pcs->md_rate_est_ctx->coeff_costs));
-                ed_ctx->last_rate_est_coef_gen = pcs->rate_est_gen;
             }
             // Segment-loop
             for (;;) {
@@ -1805,12 +1813,13 @@ SvtErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                             // sets the SB context from its neighbours
                             update_sb_cdf_and_rate_est(
                                 pcs, ed_ctx, sb_ptr, sb_index, sb_origin_x, sb_origin_y, pic_width_in_sb, sb_size_log2);
+                            ed_ctx->md_ctx->md_rate_est_ctx = ed_ctx->md_ctx->rate_est_table;
+                            // The context of the SB, which the palette color map costs (av2_cost_color_map()) point into
+                            md_ctx->av2x->e_mbd.tile_ctx = &pcs->ec_ctx_array[sb_index];
                         } else {
-                            pcs->ec_ctx_array[sb_index] = pcs->md_frame_context;
+                            ed_ctx->md_ctx->md_rate_est_ctx = pcs->md_rate_est_ctx;
+                            md_ctx->av2x->e_mbd.tile_ctx    = &pcs->md_frame_context;
                         }
-                        ed_ctx->md_ctx->md_rate_est_ctx = ed_ctx->md_ctx->rate_est_table;
-                        // The context of the SB, which the palette color map costs (av2_cost_color_map()) point into
-                        md_ctx->av2x->e_mbd.tile_ctx = &pcs->ec_ctx_array[sb_index];
 
                         // Configure the SB
                         svt_aom_mode_decision_configure_sb(ed_ctx->md_ctx, pcs, sb_ptr->qindex);

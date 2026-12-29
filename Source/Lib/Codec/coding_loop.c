@@ -388,7 +388,7 @@ static void record_block_coeffs(PictureControlSet* pcs, EncDecContext* ctx, BlkS
     xd->mi_stride            = cm->mi_params.mi_stride;
     xd->cctx_type_map        = cm->mi_params.cctx_type_map + grid_idx;
     xd->cctx_type_map_stride = cm->mi_params.mi_stride;
-    xd->tile_ctx             = &pcs->ec_ctx_array[ctx->sb_index];
+    xd->tile_ctx             = pcs->cdf_ctrl.enabled ? &pcs->ec_ctx_array[ctx->sb_index] : &pcs->md_frame_context;
     x->cb_coef_buff          = &pcs->coeff_buffer_base[ctx->sb_index];
     x->mbmi_ext_frame        = &blk_ptr->mbmi_ext_frame;
 

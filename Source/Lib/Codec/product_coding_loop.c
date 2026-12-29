@@ -3010,10 +3010,12 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
     derive_me_offsets(pcs->ppcs->scs, pcs, ctx);
 
     svt_aom_init_xd(pcs, ctx, pc_tree);
-    av2_set_error_per_bit(&ctx->md_rate_est_ctx->mv_costs,
-                          ctx->hbd_md ? ctx->rdmult[SVT_10_BIT_MD] : ctx->rdmult[SVT_8_BIT_MD]);
-    ctx->md_rate_est_ctx->mv_costs.sadperbit = svt_aom_get_sad_per_bit(ctx->qp_index,
-                                                                       ctx->encoder_bit_depth > SVT_EIGHT_BIT);
+    {
+        const int sb_rdmult = (int)(ctx->hbd_md ? ctx->rdmult[SVT_10_BIT_MD] : ctx->rdmult[SVT_8_BIT_MD]);
+        ctx->av2x->svt_mv_errorperbit = AVMMAX(sb_rdmult >> RD_EPB_SHIFT, 1);
+        ctx->av2x->svt_mv_sadperbit   = svt_aom_get_sad_per_bit(ctx->qp_index,
+                                                                ctx->encoder_bit_depth > SVT_EIGHT_BIT);
+    }
 
     // Extended SDP: a block of an intra region has no inter candidates, so no use for the MV references, ME and PME
     // (but IntraBC reads the MV references of INTRA_FRAME)
