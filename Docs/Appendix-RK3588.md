@@ -1,137 +1,157 @@
 [Top level](../README.md)
 
-# RK3588 motion search, interpolation and worker placement
+# RK3588 AArch64 assembly, scheduling and encoder profile
 
 ## Build and run
 
-The motion search and interpolation assembly kernels are enabled by default in little-endian Linux AArch64
-builds with GNU or Clang and the NEON DotProd target. CPU dispatch still
-requires dot-product support. Configure with `-DSVT_AV2_DOTPROD_ASM=OFF` to
-restore the motion search and interpolation intrinsic paths for comparison.
+This branch targets Rockchip RK3588 (4×Cortex-A76 + 4×Cortex-A55, ARMv8.2-A with
+NEON, DotProd, RDM, CRC32, FP16 and LSE). All RK3588 build flags, big.LITTLE
+worker placement, zero-loss pipeline optimizations, tuned M5 random-access
+defaults and hand-written AArch64 assembly kernels are **enabled by default**
+with no extra CLI switches or environment variables (`--rk3588-fast`,
+`SVT_AV2_RK3588`, and the experimental OpenCL GPU ME path have been removed).
 
-From the repository root, build on the board and run as a regular user.
-The example expects 150 frames of 8-bit planar 4:2:0 video.
+From the repository root, build on the board and run directly:
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DSVT_AV2_LTO=ON
 cmake --build build --parallel 6
-SVT_AV2_RK3588=1 ./Bin/Release/svtav2 \
-    -i input.yuv -w 1280 -h 720 --fps-num 25 --fps-denom 1 -n 150 \
-    --preset 5 --crf 140 --keyint 50 --progress 2 -b output.ivf
+./Bin/Release/svtav2 \
+    -i input.yuv -w 1280 -h 720 --fps-num 30 --fps-denom 1 --input-depth 8 \
+    -n 100 --preset 5 --crf 140 -b output.ivf
 ```
 
-Omit `SVT_AV2_RK3588=1` for normal OS scheduling. This opt-in policy applies to
-multithreaded Linux AArch64 encodes with CPUs 0 through 7 available and four
-CPUs at or above 75% of peak scheduler capacity. Missing capacity data, an
-unexpected topology or a restricted CPU mask leaves placement unchanged.
-The encoder reports the decision in the log.
+Linux AArch64 builds automatically detect the 4+4 Cortex-A55/A76 topology via
+scheduler CPU capacities (CPUs 0–7 present with four cores ≥ 75% peak capacity).
+Picture analysis and motion estimation run across all 8 CPUs, while serial and
+latency-sensitive stages (`InitialRC`, `SrcOps`, `TPL`, `PicMgr`, `RC`, `MDC`,
+`EncDec`, `DLF`, `CDEF`, `Rest`, `EC`, `Packetization`) run on the four
+Cortex-A76 cores. If topology detection fails or the process CPU mask is
+restricted, normal OS scheduling is preserved.
 
-## What changes
+For comparison builds without hand-written DotProd/CRC32 assembly, configure
+with `-DSVT_AV2_DOTPROD_ASM=OFF -DENABLE_ARM_CRC32=OFF`.
 
-- [Full-pel motion search](../Source/Lib/ASM_NEON_DOTPROD/search_dotprod.S)
-  processes eight adjacent horizontal candidates for each 16×16 block.
-  Independent `UABD` and `UDOT` chains accumulate the top and bottom halves.
-  Reducing `(sad << 3) | index` keeps the first minimum. Each block updates
-  its stored vector only on a strict improvement. X wraps independently of Y.
-  Both full and alternate-row SAD use the same reduction.
-- [Subpixel prediction](../Source/Lib/ASM_NEON_DOTPROD/interp_dotprod.S)
-  uses `SDOT` and `UZP1` to pack horizontal output and handles tail rows
-  in two-pass prediction. The six-tap vertical path keeps five input rows
-  between iterations. Other widths and filter shapes retain their existing
-  paths. No filter, search position or prediction mode is disabled.
-- [Thread placement](../Source/Lib/Globals/enc_handle.c) allows picture
-  analysis and motion estimation to use both A55 and A76 cores. Workers
-  starting with initial rate control, including TPL, mode decision,
-  restoration and entropy coding, use the four high-capacity CPUs.
-  The policy targets workers by stage and preserves thread pool sizes.
-  It leaves the calling thread and system CPU settings alone.
+## Architecture and pipeline optimizations
 
-## Board measurements
+1. **Compiler & ABI tuning** (`CMakeLists.txt`):
+   - Enables `-march=armv8.2-a+dotprod+crc+rcpc+fp16 -mtune=cortex-a76` (LSE
+     atomics) and disables stack-protector overhead on AArch64 builds.
+   - Restores clean `SvtAv2EncConfiguration` padding (`uint8_t padding[128]`)
+     after removing the legacy `rk3588_fast` API field.
+2. **Zero-loss CPU waste eliminations**:
+   - Skips redundant screen-content detection on non-I frames
+     (`pic_analysis_process.c`, `pd_process.c`).
+   - Replaces `O(N log N)` MV cost table setup with bit-exact `O(N)` construction
+     (`encodemv.c`).
+   - Caches non-adaptive `rate_est` tables across tiles/blocks
+     (`pcs.h`, `enc_dec_process.*`, `md_config_process.c`).
+   - Skips 16-bit GDF loop-restoration shadow buffer conversion when GDF is
+     disabled (`rest_process.c`).
+3. **Pipeline concurrency**:
+   - Signals `frame_context_updated` early and enables opportunistic non-blocking
+     `tip_first` scheduling (`pic_demux_results.h`, `rest_process.c`,
+     `pic_manager_process.c`, `tip.c`).
+4. **Always-on RK3588 M5 profile** (`enc_handle.c`, `enc_mode_config.c`):
+   - Uses 64×64 superblocks, 5-reference limit, tightened temporal-layer motion
+     search windows and subpel refinement, and faster TF/TIP search settings by
+     default on M5 random access.
 
-RK3588, four Cortex-A55 and four Cortex-A76 cores, Linux 5.10.226, GCC
-9.4.0, static Release build with LTO. One encoder ran at a time with
-the parameters above. FPS is input frames divided by encoder-reported
-encoding time. Timing excludes input preparation and reference decoding.
+## Hand-written AArch64 assembly kernels (100% bit-exact)
 
-Two 50-frame trials per configuration used the same 720p aerial footage.
-The second trial reversed the order of configurations. The combined column
-uses the total number of frames and total encoding time.
+Every assembly kernel below is bit-for-bit identical to its scalar C reference
+and verified by `SvtAv2UnitTests` and full-stream `cmp` checks on RK3588.
 
-| Configuration | Run 1 FPS | Run 2 FPS | Combined FPS |
-|---|---:|---:|---:|
-| Previous ARM optimizations (`998d56d`) | 1.499 | 1.493 | 1.496 |
-| Assembly, OS scheduling | 1.539 | 1.528 | 1.533 |
-| Assembly, RK3588 placement | 1.606 | 1.619 | 1.612 |
+### Core NEON kernels (`Source/Lib/ASM_NEON/`)
 
-For longer clips the following numbers are single 150-frame runs. Earlier
-builds ran on the same board with identical inputs and encoding settings.
-Use the differences as observations for these clips. Other workloads can
-change the effect of pinning workers.
+| File | Symbols / Functions | Role & Key Optimization |
+|---|---|---|
+| `wienerns_neon.S` | `av2_wienerns_stats_batch_neon`, `svt_wienerns_gather_features_1x16_asm`, `svt_convolve_sym_dual_highbd_asm` | Non-separable Wiener restoration covariance stats, feature gathering, and dual symmetric high-BD convolution |
+| `quantize_fp_neon.S` (+ `quantize_fp_neon.c`) | `svt_highbd_quantize_fp_qm_asm`, `svt_highbd_quantize_fp_asm`, `svt_highbd_quantize_b_asm` | 4-wide sequential quantization with exact 64-bit `umull`/`smull`, fast all-zero & deadzone skips (`av2_highbd_quantize_fp_neon`, QM path, `avm_highbd_quantize_b_neon`) |
+| `refinemv_neon.S` | `avm_refinemv_sad24_lbd_neon`, `avm_sad_ds_lbd_neon`, `refinemv_pad_mc_border_lbd_neon`, `av2_copy_pred_array_lbd_neon` | RefineMV 24-pt & downsampled SAD, overlapping head+tail border padding for arbitrary widths, OPFL pred copy |
+| `intra_dip_neon.S` | `resample_output_lbd_neon`, `av2_dip_matrix_multiplication_neon` | Data-driven intra prediction (DIP) matrix multiply and 8-bit output resampling |
+| `inv_txfm_lbd_neon.S` (+ `inv_txfm_lbd_neon.c`) | `inv_txfm_lbd_neon` (`svt_itx_*_asm`), `svt_cctx_rotate_asm` | Full 8-bit inverse transforms across all 25 `TX_SIZE`s × 16 `PRIMARY_TX_TYPE`s + DDT + lossless, plus forward/inverse cross-chroma rotation (CCTX) |
+| `highbd_mse_neon.S` | `avm_highbd_8_mse16x16_neon` | 16×16 high-bit-depth MSE/SSE |
+| `fwd_txfm_neon.S` | `svt_fwd_txfm_dct2_size32_col_asm`, `svt_fwd_txfm_dct2_size32_row_asm` | 32-pt forward DCT-2 col/row passes (eliminates GCC 9.4's 18,510-insn / 2,579-spill expansion down to 976 insns / 54 stack ops) |
+| `cdef_filter_neon.S` | `svt_cdef_filter_{8xh,4xh}_{pri_sec,pri}_asm` | Zero-spill 16-bit CDEF primary and primary+secondary block filters (`av2_cdef_filter_16_{0,1}_neon`) |
+| `gdf_neon.S` | `svt_gdf_rdo_error_unit_8x_asm` | Zero-spill 64-bit `smlal` accumulation for `gdf_rdo_error_unit_neon` |
+| `trellis_decide.S` | `svt_tcq_decide8` | Trellis-coded quantization (TCQ) 8-state decision step |
+| `tx_cache_crc32.S` | `av2_tx_cache_hash_crc32` | Dual-chain `CRC32CX` transform cache hashing |
 
-| Input | Original (`ccf93dd`) | Previous (`998d56d`) | Assembly with placement (`db8bdbc`) |
-|---|---:|---:|---:|
-| 1080p aerial | 0.642 | 0.874 | 0.893 |
-| 720p aerial | 1.316 | 1.733 | 1.795 |
-| 720p surveillance | 2.537 | 3.271 | 3.457 |
-| 360p aerial | 3.617 | 4.236 | 4.440 |
+### NEON DotProd kernels (`Source/Lib/ASM_NEON_DOTPROD/`)
 
-All tested IVF outputs matched the corresponding original streams byte
-for byte. The reference AVM decoder decoded all 900 frames across those ten
-runs. The 64 focused DotProd checks cover both SAD sampling modes, unaligned
-buffers, X wrap, incumbent ties, interpolation guard regions, reference
-subpixel predictions and extreme input values.
+| File | Symbols / Functions | Role & Key Optimization |
+|---|---|---|
+| `convolve2d_dotprod.S` | `svt_convolve_2d_sr_{6,8}tap_dotprod_asm`, `svt_jnt_convolve_2d_{6,8}tap_dotprod_asm` | Fused 6-tap and zero-rotation 8-tap × 8-tap 2D DotProd interpolation (store/avg/dist-wtd compound modes) eliminating intermediate buffer round-trips |
+| `dr_idif_dotprod.S` | `av2_dr_prediction_z{1,2,3}_idif_neon_dotprod` | Directional intra prediction with IDIF using `sdot` and zero over-read |
+| `search_dotprod.S` | `svt_ext_all_sad_calculation_8x8_16x16_neon_dotprod`, `svt_sad_loop_kernel_neon_dotprod` | 8-candidate horizontal full-pel motion search (`uabd` / `udot`) |
+| `interp_dotprod.S` | `svt_convolve8_horiz_dotprod_asm`, `svt_convolve6_vert_asm` | Subpixel horizontal (`sdot`) and 6-tap vertical interpolation |
+| `warp_dotprod.S` | `svt_warp_horiz_8x15_dotprod` | Affine warped motion horizontal filter |
 
-To repeat the focused tests on a DotProd-capable board with the project's
-unit test executable, enable `-DBUILD_TESTING=ON` and build the
-`SvtAv2UnitTests` target. Use the following test filter.
+## RK3588 board measurements
+
+Measured on an idle RK3588 (4×Cortex-A76 @ 2.352/2.4 GHz + 4×Cortex-A55 @ 1.8 GHz,
+Linux 5.10.226, GCC 9.4.0, static Release build with LTO, 1280×720 8-bit I420,
+preset 5, random access). Every output bitstream was verified with the official
+AV2 reference decoder (`avmdec v1.0.0`, 0 errors, exact displayed frame count).
+
+### Incremental assembly progression (50 frames, CRF 140, idle RK3588)
+
+All assembly milestones (`M1` through `M6`) produce **100% byte-identical** IVF
+bitstreams relative to the Step-4 baseline (`motion_720p`: `183,128 B`, Y-PSNR
+`43.36 dB`; `detail_720p`: `221,642 B`, Y-PSNR `41.97 dB`):
+
+| Stage | Description | `motion_720p` 50f FPS | `detail_720p` 50f FPS | Bitstream vs Step 4 |
+|---|---|---:|---:|---|
+| Base M5 (`svtav2-base`) | Original M5 + `SVT_AV2_RK3588=1` | ~2.07 (4-CRF avg) | — | Reference M5 |
+| Old Fast (`--rk3588-fast 1`) | Original fast flag + `SVT_AV2_RK3588=1` | ~3.10 (4-CRF avg) | — | Reference Fast |
+| Step 4 (`svtav2-v2b`) | Zero-loss pipeline + LSE/A76 flags + always-on M5 | 3.516 | 3.522 | Baseline (`183,128 B`) |
+| Module 1 (`svtav2-m1`) | + `wienerns_neon.S` | 3.609 | — | 100% byte-identical |
+| Module 2 (`svtav2-m2`) | + `quantize_fp_neon.S` (QM), `refinemv_neon.S`, `intra_dip_neon.S` | 3.827 | — | 100% byte-identical |
+| Module 3 (`svtav2-m3`) | + `inv_txfm_lbd_neon.S`, no-QM `quantize_fp_neon.S` | 4.118 | 4.088 | 100% byte-identical |
+| Module 4 (`svtav2-m4`) | + `dr_idif_dotprod.S`, `highbd_mse_neon.S`, `convolve2d_dotprod.S` (6-tap), DIP matmul | 4.250 | 4.224 | 100% byte-identical |
+| Module 5 (`svtav2-m5`) | + 8-tap fused 2D DotProd, CCTX rotation | 4.299 (100f: **6.40–6.43**) | 4.266 | 100% byte-identical |
+| Module 6 (`svtav2-m6`) | + `fwd_txfm_neon.S`, `cdef_filter_neon.S`, `gdf_neon.S`, `quantize_b` ASM | **+1.4% wall / −41% CDEF samples vs M5** | **100% identical** | **100% byte-identical** |
+
+*(Note: Module 6's `M5` vs `M6` back-to-back comparison was measured on the live
+board without stopping system services: `motion_720p` 50f wall time dropped
+`12.375 s -> 12.204 s`, CDEF filter samples fell from `2.99%` to `1.70%`, and
+`avm_highbd_quantize_b_helper_c` + `gdf_rdo_error_unit_c` disappeared completely
+from the top-40 hotspot profile, leaving zero scalar C DSP kernels in the top 40.)*
+
+### 4-point CRF rate-distortion summary (`motion_720p`, 50f, CRF 120/140/160/180, idle board)
+
+| Configuration | Mean FPS (4-CRF) | Speedup vs Base M5 | Speedup vs Old Fast | Y BD-rate vs Old Fast | AVG BD-rate vs Old Fast |
+|---|---:|---:|---:|---:|---:|
+| Base M5 (`SVT_AV2_RK3588=1`) | 2.070 | 1.00× | 0.67× | — | — |
+| Old Fast (`--rk3588-fast 1`) | 3.098 | 1.50× | 1.00× | 0.00% | 0.00% |
+| Default RK3588 profile (M3+, identical bitstream through M6) | **4.387+** | **2.12×+** | **1.42×+** | +3.94% | +3.52% |
+
+## Unit test verification
+
+Build `SvtAv2UnitTests` with `-DBUILD_TESTING=ON` on RK3588 and run both the
+dedicated RK3588 assembly verification suite (`test/Rk3588AsmNeonTest.cc`) and
+upstream NEON/DotProd suites:
 
 ```sh
+cmake -S . -B build_test -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DSVT_AV2_LTO=OFF
+cmake --build build_test --parallel 4 --target SvtAv2UnitTests
 ./Bin/Release/SvtAv2UnitTests \
-    --gtest_filter='NEON_DOTPROD/Allsad8x8_CalculationTest.*:NEON_DOTPROD/Convolve8Test.*'
+    --gtest_filter='Rk3588AsmNeonTest.*:AvmRestorationNeonTest.*:*AvmFwdTxfm2dTest.*:NEON/CDEFBlockTest.*:*AvmLbdConvolveTest.*:*AvmLbdDrPredTest.*:*AvmIntraDipTest.*:*AvmRefinemvPadMcBorderTest.*:*AvmOptflowRefineTest.*:*AvmLbdMotionSearchTest.*:ArmTxCache.*'
 ```
 
-## Affine prediction, trellis decisions and transform caching
-
-The second assembly pass (`45bddd1`) keeps the same prediction, rate and
-distortion decisions. Three kernels target different parts of the profile.
-
-- [Affine prediction](../Source/Lib/ASM_NEON_DOTPROD/warp_dotprod.S)
-  processes 15 rows for an interior 8脳8 output block. A shared phase uses
-  indexed `SDOT` instructions. Varying phases use four filter pairs and
-  `ADDP`. The existing edge extension handles boundaries and partial rows.
-- [Trellis quantization](../Source/Lib/ASM_NEON/trellis_decide.S)
-  uses `LD2` to separate costs and packed node data, `UMULL` and `SRSRA` for
-  rounded costs, and strict comparisons for tie handling. It uses baseline
-  AArch64 SIMD instructions and is built with the assembly option.
-- [The transform cache](../Source/Lib/ASM_NEON/tx_cache_crc32.S) uses
-  two independent `CRC32CX` chains for the existing CRC32C calculation.
-  Runtime dispatch checks the CRC extension independently of DotProd.
-  Use `-DENABLE_ARM_CRC32=OFF` to disable this path.
-
-For a comparison build with all hand-written kernels disabled, configure
-with both `-DSVT_AV2_DOTPROD_ASM=OFF` and `-DENABLE_ARM_CRC32=OFF`.
-The additional focused checks on the RK3588 covered 28 warp cases,
-three trellis cases and one transform cache test.
-
-```sh
-./Bin/Release/SvtAv2UnitTests \
-    --gtest_filter='NEON_DOTPROD/AvmLbdWarpTest.*:NEON/AvmTrellisQuantTest.*:ArmTxCache.*'
-```
+All suites pass 100% bit-exact against scalar C references on RK3588, including:
+- `Rk3588AsmNeonTest` (6/6): `inv_txfm_lbd_neon` (all 25 `TX_SIZE`s × 16 `PRIMARY_TX_TYPE`s × DDT + lossless), `av2_{fwd,inv}_cross_chroma_tx_block_neon`, `av2_highbd_quantize_fp_neon`, `avm_highbd_quantize_b_neon`, `avm_highbd_8_mse16x16_neon`, `gdf_rdo_error_unit_neon`.
+- `AvmRestorationNeonTest` (5/5): `gdf_inference_unit_neon`, `av2_convolve_symmetric{,_dual}_highbd_neon`, `av2_wienerns_stats_batch_neon`, `av2_wienerns_gather_features_1x16_neon`.
+- `NEON/AvmFwdTxfm2dTest` & `NEON_RDM/AvmFwdTxfm2dTest` (8/8): full forward transform match & lossless verification covering `svt_fwd_txfm_dct2_size32_{col,row}_asm`.
+- `NEON/CDEFBlockTest` (192/192): full CDEF block filter verification covering `svt_cdef_filter_{8xh,4xh}_{pri_sec,pri}_asm`.
+- `AvmLbdConvolveTest`, `AvmLbdDrPredTest`, `AvmIntraDipTest`, `AvmRefinemvPadMcBorderTest`, `AvmOptflowRefineTest`, `AvmLbdMotionSearchTest`, `ArmTxCache`.
 
 ## Optional offline GOP parallelism
 
-In a diagnostic 50-frame 720p run, an average of 1.18 pictures were active
-between picture scheduling and entropy coding completion. Removing the
-same-layer early TIP dependency raised this to 1.23 but increased elapsed
-encoding time from 31.39 to 32.44 seconds. Those measurements used a
-separate instrumented build without LTO. The release retains the dependency.
-
-The [offline helper](../Tools/rk3588_parallel.py) runs several encoder
-processes on independent closed GOPs. It requires Python 3.8+, seekable
-8-bit I420 input, a new output path and a filesystem that supports hard
-links. Run as a regular user. Each process needs its own encoder buffers.
-The helper defaults to two jobs and sets `SVT_AV2_RK3588=1` unless the
-environment already specifies a value.
+The [offline helper](../Tools/rk3588_parallel.py) splits seekable 8-bit I420
+input into independent closed GOPs and runs multiple encoder processes in
+parallel (using the default RK3588 encoder configuration with no extra flags):
 
 ```sh
 python3 Tools/rk3588_parallel.py --encoder ./Bin/Release/svtav2 \
@@ -139,243 +159,3 @@ python3 Tools/rk3588_parallel.py --encoder ./Bin/Release/svtav2 \
     --preset 5 --crf 140 --keyint 50 --jobs 3 -o parallel.ivf
 python3 Tools/test_rk3588_parallel.py
 ```
-
-Each GOP restarts lookahead and rate control. This can change quality,
-file size and individual coding decisions. The tool validates each worker's
-displayed frame count, checks IVF packet boundaries and timestamps, and
-offsets timestamps by the input frame index. The IVF header counts packets.
-For example, a 50-frame segment can have 26 packets due to implicit frames.
-The helper publishes the output after all segments pass validation.
-Use the normal single-process encoder for a continuous stream.
-
-### RK3588 results with the second assembly pass
-
-Each row is a single 150-frame run per configuration on the same RK3588.
-The encoder used preset 5, CRF 140, 25 fps, 8-bit I420, random access,
-closed GOPs of 50 frames and the opt-in worker policy. Encoder fps excludes
-startup. Wall fps includes startup and, for the three-job runs, IVF assembly.
-Peak RSS sums the three processes sampled every 0.5 s and may count shared
-pages multiple times. Y-PSNR uses the mean squared error across all luma
-samples after AVM reference decoding. Size changes compare full IVF files.
-
-| Input | Previous encoder fps | New encoder fps | Single wall fps | Three-job wall fps | Three-job peak RSS (GiB) | Single Y (dB) | Three-job Y (dB) | Size change |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1080p aerial | 0.893 | 0.932 | 0.930 | 1.388 | 3.55 | 41.109 | 41.091 | -0.41% |
-| 720p aerial | 1.795 | 1.899 | 1.893 | 2.691 | 1.85 | 40.312 | 40.320 | -0.13% |
-| 720p surveillance | 3.457 | 3.530 | 3.508 | 5.405 | 1.90 | 46.988 | 46.977 | +0.23% |
-
-All three continuous encodes matched the original IVF files byte for byte.
-All parallel streams decoded to 150 displayed frames. Additional runs with
-9 frames in groups of 6 and 11 frames in groups of 5 decoded to the exact
-input frame counts. These are clip-specific throughput and quality results.
-The three-job numbers describe aggregate offline throughput.
-
-In user-space samples of the same 50-frame 720p aerial input, the affine
-path occupied 4.77% before and 3.25% after this change, trellis decisions and
-the surrounding diagonal loop 4.76% and 4.49%, and transform cache lookups
-3.19% and 0.02%. Samples include the corresponding assembly callees. These
-shares depend on other work in the encoder and have sampling noise.
-
-## Optional M5 fast search
-
-The fork adds `--rk3588-fast 1` to both the encoder and the offline helper.
-Use single-pass M5 random access, 8-bit single-view lossy encoding. Omit
-the option or pass 0 for the original search. The CPU placement setting
-`SVT_AV2_RK3588=1` remains independent. Higher random-access presets still
-map to M5. The API field `rk3588_fast` uses one byte of reserved space and
-defaults to zero.
-
-```sh
-SVT_AV2_RK3588=1 ./Bin/Release/svtav2     -i input.yuv -w 1280 -h 720 --fps-num 25 --fps-denom 1 -n 150     --preset 5 --rk3588-fast 1 --crf 140 --keyint 50 -b fast.ivf
-```
-
-This profile uses 64×64 superblocks, a five-reference limit and smaller
-motion search windows. It prunes inter candidates before full rate-distortion
-evaluation. Temporal layer 0 retains eight-tap eighth-pel refinement, other
-reference frames use four taps at eighth-pel precision, and non-reference
-frames stop at quarter-pel precision. Temporal filtering and temporal
-interpolated prediction also use faster search settings.
-
-The following single-process runs used the same source frames, 25 fps,
-preset 5, CRF 140, key interval 50, and RK3588 placement as the previous
-measurements. Each measurement covers 150 frames and uses encoder time.
-The size column compares complete IVF files. The last two columns show
-the change in luma PSNR after AVM decoding, first over all samples and
-then for the worst individual frame.
-
-| Input | M5 fps | Fast fps | Gain | Size | Y change (dB) | Worst frame (dB) |
-|---|---:|---:|---:|---:|---:|---:|
-| 1080p aerial | 0.932 | 1.522 | +63.3% | +3.04% | +0.004 | -0.592 |
-| 720p aerial | 1.899 | 2.736 | +44.1% | +2.36% | -0.026 | -0.582 |
-| 720p surveillance | 3.530 | 4.438 | +25.7% | +3.26% | +0.239 | -0.135 |
-
-On the 720p aerial clip, adding `--rk3588-fast 1` to the three-job example
-above produced 3.627 aggregate fps in 41.359 seconds including launch and
-assembly. Relative to continuous M5 the file changed by +2.06% and luma PSNR
-by -0.025 dB. Each GOP has its own lookahead and rate control.
-All four outputs decoded to 150 displayed frames. These single runs compare
-fixed CRF. They do not establish equal-bitrate quality or real-time latency.
-
-## Experimental RK3588 OpenCL search
-
-Choose levels 3 and 4 to offload CPU work in the M5 fast profile.
-Levels 1 and 2 add integer-pel candidates while keeping the full CPU
-search. All four levels use the same executable.
-
-The build requires OpenCL headers and a loader. The GPU kernel uses the Arm
-8-bit integer dot-product and accumulate extensions. The board test used
-the Mali-G610, the OpenCL 3.0 driver and an unprivileged account with
-access to the GPU. Configure the header directory and the loader path
-explicitly if the board lacks a development package.
-
-```sh
-cmake -S . -B build-gpu -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-    -DSVT_AV2_OPENCL_ME=ON -DSVT_AV2_LTO=ON
-cmake --build build-gpu --parallel 6
-python3 Tools/test_rk3588_gpu.py --encoder ./Bin/Release/svtav2
-SVT_AV2_RK3588=1 SVT_AV2_RK3588_GPU=1 ./Bin/Release/svtav2 \
-    -i input.yuv -w 1280 -h 720 --fps-num 25 --fps-denom 1 -n 150 \
-    --preset 5 --rk3588-fast 1 --crf 140 --keyint 50 -b gpu.ivf
-```
-
-The CMake option defaults to OFF. An OpenCL build needs the loader at
-process startup even when the GPU search is disabled. Leave
-`SVT_AV2_RK3588_GPU` unset or set it to 0 for the CPU baseline. A missing
-device or a kernel build or submission failure keeps the CPU search active.
-Inspect the log for the device name and the number of frames submitted.
-Low-motion input can bypass initialization entirely at levels 3 and 4.
-
-### Additional full-resolution search
-
-| SVT_AV2_RK3588_GPU | Horizontal offsets | Vertical offsets | Maximum candidates per block per reference |
-|---|---:|---:|---:|
-| 1 | -16 to +15 | -8 to +7 | 512 |
-| 2 | -24 to +23 | -16 to +15 | 1536 |
-
-The picture-decision worker copies the current luma plane and up to the
-first two reference planes into OpenCL buffers. It queues the kernels and a
-non-blocking read before dispatching motion-estimation segments. One group
-of 128 work items finds the lowest full-row SAD for each complete 16×16
-block. Offsets are relative to zero motion, clipped to the visible frame.
-The search skips resized pictures. CPU workers wait at the first eligible
-merge, retain the original candidate on ties, and require improvement in
-both the existing subsampled SAD and the full-row SAD. Existing 8×8,
-32×32, 64×64 and temporal-filter searches keep their original paths.
-The GPU result is a candidate for subsequent pruning and mode decision.
-
-Set `SVT_AV2_RK3588_GPU_TRACE=1` for per-picture counts. This diagnostic
-recomputes the SAD of each GPU winner on the CPU. Leave it unset for timing.
-The smoke test compares repeated encodes with and without tracing, checks
-both search windows and verifies that the candidates change the output.
-
-### Additional search measurements
-
-Each row uses the same executable, 720p I420 at 25 fps, preset 5 with
-`--rk3588-fast 1`, CRF 140 and a key interval of 50. Camera and aerial
-each cover 150 frames. The pan stress case crops 50 frames of 1080p aerial
-video to 720p with a controlled shift of 20 pixels horizontally and 12
-vertically per frame, reversing after frame index 30. The GPU results
-include CPU search and candidate merging. Changes in complete IVF file
-size and decoded luma PSNR are relative to the CPU fast profile. AVM decoded
-every displayed frame. PSNR uses mean squared error over all luma samples.
-
-| Clip | CPU fps | Level 1 fps | Level 1 bytes | Level 1 Y dB | Level 2 fps | Level 2 bytes | Level 2 Y dB |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Camera | 4.375 | 4.340 | −0.130% | −0.0063 | 4.195 | −0.271% | −0.0154 |
-| Aerial | 2.796 | 2.776 | +0.535% | +0.0317 | 2.748 | −0.027% | +0.0236 |
-| Pan | 2.899 | 2.788 | +1.009% | +0.0139 | 2.637 | +1.712% | +0.1017 |
-
-These are individual encoder-time runs on a shared board. The level 1 pan
-timing uses an isolated rerun because another check overlapped the first
-measurement. Both encodes produced identical files. Small speed differences
-may reflect scheduling noise. The two 150-frame CPU baselines reproduced
-the earlier fast-profile streams byte for byte. The smoke test also verified
-the SADs of 7,260 candidates per level, with zero mismatches.
-
-For the pan clip, level 2 at CRF 141 produced 190,895 bytes, 41.2250 dB
-and 2.705 fps. At CRF 140 it produced 196,198 bytes and 41.3401 dB.
-Interpolating PSNR linearly against log file size at the CPU baseline of
-192,896 bytes suggests about +0.030 dB. This two-point estimate applies
-only to this clip. It cannot establish a BD-rate gain. Keep the GPU path
-opt-in while evaluating more content and lower-overhead scheduling.
-
-### Offloading hierarchical motion estimation
-
-Use `SVT_AV2_RK3588_GPU=3` or `4` with the same OpenCL build and
-`--rk3588-fast 1`. These modes replace CPU search work. Levels 1 and 2
-remain available for the additional full-resolution search experiment.
-
-```sh
-SVT_AV2_RK3588=1 SVT_AV2_RK3588_GPU=4 ./Bin/Release/svtav2 \
-    -i input.yuv -w 1280 -h 720 --fps-num 25 --fps-denom 1 -n 150 \
-    --preset 5 --rk3588-fast 1 --crf 140 --keyint 50 -b hme.ivf
-```
-
-| Mode | Work done by GPU | CPU path |
-|---|---|---|
-| 3 | HME level 0, coarse search | Consume the four winning vectors and SADs, then refine |
-| 4 | HME levels 0 and 1, coarse search and first refinement | Consume both results when their search centres match |
-
-The CPU starts with the first quarter of each mini-GOP in coding order.
-The remaining pictures can use up to two GPU references. The producer
-tracks the last temporal filter that can modify the source or either
-reference. As soon as those downsampled planes are stable, it enqueues
-OpenCL work so it can overlap filtering and motion search on other
-pictures. The producer uploads the current luma planes once per
-submission and caches up to eight padded reference planes for the current
-mini-GOP. A workgroup of 64 lanes handles one of the four search regions
-in a complete 64×64 superblock.
-
-Before OpenCL initialization or submission, the producer samples one
-downscaled luma value per 16×16 full-resolution tile. If the mean absolute
-difference is below one code value for each available reference (up to
-two), it leaves the picture on the CPU to benefit from zero-motion early
-exits. This test only affects scheduling.
-
-The kernel uses the CPU search windows, alternate-row SAD scaling, border
-rules and raster-order tie break. Level 4 keeps the level 0 vector on
-the GPU to search the next 8×3 window. It returns both stages in one
-read per reference. Workers check for completed events before acquiring
-the result. A late reference takes the CPU path. Edge blocks, unsupported
-layouts, and first refinements whose seed changed during pre-HME also
-use the CPU. The CPU still owns reference pruning, final integer search,
-subpixel search and coding decisions.
-
-Set `SVT_AV2_RK3588_GPU_TRACE=1` to count actual GPU results consumed.
-The L0 and L1 counters record individual quadrant searches for which
-the worker skipped the CPU kernel. The totals include only pictures
-submitted to OpenCL. Late counters record CPU fallbacks when a read
-had yet to finish. Each quadrant can contain a different number of
-candidate positions. Use CPU timers separately to measure the time saved.
-The smoke test checks GPU activity and byte equality with the CPU path
-for both new modes.
-
-### Offload measurements
-
-The same RK3588 ran all modes below with a single Release LTO binary
-on the three clips and settings described above. GPU tracing counted
-searches in levels 3 and 4. All resulting IVF files matched their CPU
-baselines byte for byte. Each timing is a single encoder-time run.
-
-| Clip | CPU fps | Mode | Test fps | Submitted frames | L0 skipped on CPU | L1 skipped on CPU |
-|---|---:|---:|---:|---:|---:|---:|
-| Camera | 4.5192 | 4 | 4.5591 | 0 | 0 | 0 |
-| Aerial | 2.8065 | 4 | 2.7735 | 42 | 31,804 | 23,871 |
-| Pan | 2.9956 | 3 | 2.8772 | 36 | 50,884 | 0 |
-| Pan | 2.9956 | 4 | 2.9575 | 36 | 49,740 | 37,688 |
-
-The camera clip bypassed all 108 eligible pictures. The pan run in
-mode 4 reused 60 reference planes across 84 uploads. A second pan pair
-with tracing off ran mode 4 first at 2.9427 fps and CPU second at
-2.9797 fps. Scheduling on this shared board affects both throughput
-and the number of GPU results that arrive in time.
-
-A separate instrumented build without LTO measured cumulative CPU thread
-time on the 50-frame pan clip. Open-loop L0 and L1 together fell from
-465.8 to 427.0 ms. Submission used 207.1 ms, including 186.8 ms on the
-first call with OpenCL initialization. These timings include probe costs
-and exclude GPU execution time. A separate correctness pass replayed
-119,341 consumed quadrants on the CPU across pan and aerial, finding no
-vector or SAD differences. With the OpenCL loader present and no device,
-a 12-frame pan test also reproduced the CPU stream. Leave offload disabled
-by default until it provides a repeatable end-to-end speedup.

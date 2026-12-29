@@ -112,6 +112,7 @@ set(multi_arch_files
     PictureOperatorTest.cc
     PsnrTest.cc
     ResidualTest.cc
+    Rk3588AsmNeonTest.cc
     SadTest.cc
     SatdTest.cc
     SpatialFullDistortionTest.cc

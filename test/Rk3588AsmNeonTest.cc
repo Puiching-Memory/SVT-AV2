@@ -1,0 +1,334 @@
+/*
+ * Copyright (c) 2026, Alliance for Open Media. All rights reserved.
+ *
+ * This source code is subject to the terms of the BSD 2 Clause License and
+ * the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
+ * was not distributed with this source code in the LICENSE file, you can
+ * obtain it at https://www.aomedia.org/license/software-license. If the Alliance
+ * for Open Media Patent License 1.0 was not distributed with this source code in
+ * the PATENTS file, you can obtain it at https://www.aomedia.org/license/patent-license.
+ */
+
+#if HAVE_NEON
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "gtest/gtest.h"
+
+#include "aom_dsp_rtcd.h"
+#include "av2/common/av2_txfm.h"
+#include "av2/common/blockd.h"
+#include "av2/common/common_data.h"
+#include "av2/common/gdf_block.h"
+#include "av2/common/scan.h"
+#include "common_dsp_rtcd.h"
+#include "config/av2_rtcd.h"
+#include "config/avm_dsp_rtcd.h"
+
+namespace {
+
+static bool is_valid_tx_combo(TX_SIZE tx_size, PRIMARY_TX_TYPE tx_type) {
+    const int w = tx_size_wide[tx_size];
+    const int h = tx_size_high[tx_size];
+    const int row_1d = g_hor_tx_type[tx_type];
+    const int col_1d = g_ver_tx_type[tx_type];
+    if (w == 64 && row_1d != DCT2)
+        return false;
+    if (h == 64 && col_1d != DCT2)
+        return false;
+    if (w == 32 && row_1d != DCT2 && row_1d != IDT)
+        return false;
+    if (h == 32 && col_1d != DCT2 && col_1d != IDT)
+        return false;
+    return true;
+}
+
+TEST(Rk3588AsmNeonTest, InvTxfmLbdMatchesScalar) {
+    svt_aom_setup_rtcd_internal(svt_aom_get_cpu_flags_to_use());
+    std::mt19937 rng(358801);
+    constexpr int kStride = 96;
+    std::vector<int16_t> resi(MAX_TX_SIZE * MAX_TX_SIZE);
+    std::vector<tran_low_t> coeff(MAX_TX_SQUARE);
+    std::vector<uint8_t> dst_ref(MAX_TX_SIZE * kStride);
+    std::vector<uint8_t> dst_tst(MAX_TX_SIZE * kStride);
+
+    for (int tx_size = 0; tx_size < TX_SIZES_ALL; ++tx_size) {
+        const int w = tx_size_wide[tx_size];
+        const int h = tx_size_high[tx_size];
+        const int max_eob = av2_get_max_eob((TX_SIZE)tx_size);
+        for (int tx_type = 0; tx_type < PRIMARY_TX_TYPES; ++tx_type) {
+            if (!is_valid_tx_combo((TX_SIZE)tx_size, (PRIMARY_TX_TYPE)tx_type))
+                continue;
+            for (int use_ddt = 0; use_ddt <= 1; ++use_ddt) {
+                for (int trial = 0; trial < 2; ++trial) {
+                    for (int i = 0; i < w * h; ++i) {
+                        resi[i] = (trial == 0)
+                            ? static_cast<int16_t>(static_cast<int>(rng() % 511) - 255)
+                            : static_cast<int16_t>((rng() & 1) ? 255 : -255);
+                    }
+                    std::fill(coeff.begin(), coeff.end(), 0);
+                    TxfmParam param = {};
+                    param.tx_size = (TX_SIZE)tx_size;
+                    param.primary_tx_type = (PRIMARY_TX_TYPE)tx_type;
+                    param.bd = 8;
+                    param.lossless = 0;
+                    param.use_ddt = use_ddt;
+                    param.is_inter = use_ddt;
+                    param.eob = max_eob;
+
+                    fwd_txfm_c(resi.data(), coeff.data(), w, &param);
+                    for (auto &px : dst_ref)
+                        px = static_cast<uint8_t>(rng() & 0xff);
+                    dst_tst = dst_ref;
+
+                    inv_txfm_lbd_c(coeff.data(), dst_ref.data(), kStride, &param);
+                    inv_txfm_lbd_neon(coeff.data(), dst_tst.data(), kStride, &param);
+                    ASSERT_EQ(dst_ref, dst_tst)
+                        << "tx_size=" << tx_size << " tx_type=" << tx_type
+                        << " use_ddt=" << use_ddt << " trial=" << trial;
+                }
+            }
+        }
+    }
+
+    // Lossless 4x4 WHT path
+    for (int trial = 0; trial < 8; ++trial) {
+        for (int i = 0; i < 16; ++i)
+            resi[i] = static_cast<int16_t>(static_cast<int>(rng() % 511) - 255);
+        std::fill(coeff.begin(), coeff.end(), 0);
+        TxfmParam param = {};
+        param.tx_size = TX_4X4;
+        param.primary_tx_type = DCT_DCT;
+        param.bd = 8;
+        param.lossless = 1;
+        param.eob = 16;
+        fwd_txfm_c(resi.data(), coeff.data(), 4, &param);
+        for (auto &px : dst_ref)
+            px = static_cast<uint8_t>(rng() & 0xff);
+        dst_tst = dst_ref;
+        inv_txfm_lbd_c(coeff.data(), dst_ref.data(), kStride, &param);
+        inv_txfm_lbd_neon(coeff.data(), dst_tst.data(), kStride, &param);
+        ASSERT_EQ(dst_ref, dst_tst) << "lossless trial=" << trial;
+    }
+}
+
+TEST(Rk3588AsmNeonTest, CrossChromaTxMatchesScalar) {
+    std::mt19937 rng(358802);
+    for (int bd : {8, 10}) {
+        for (TX_SIZE tx_size : {TX_4X4, TX_8X8, TX_16X16, TX_32X32, TX_4X8, TX_16X32}) {
+            const int n = av2_get_max_eob(tx_size);
+            for (int ct = 0; ct < CCTX_TYPES; ++ct) {
+                std::vector<tran_low_t> c1_ref(n), c2_ref(n);
+                for (int i = 0; i < n; ++i) {
+                    c1_ref[i] = static_cast<tran_low_t>(static_cast<int>(rng() % 40001) - 20000);
+                    c2_ref[i] = static_cast<tran_low_t>(static_cast<int>(rng() % 40001) - 20000);
+                }
+                auto c1_tst = c1_ref;
+                auto c2_tst = c2_ref;
+                av2_fwd_cross_chroma_tx_block_c(c1_ref.data(), c2_ref.data(), tx_size, (CctxType)ct, bd);
+                av2_fwd_cross_chroma_tx_block_neon(c1_tst.data(), c2_tst.data(), tx_size, (CctxType)ct, bd);
+                ASSERT_EQ(c1_ref, c1_tst) << "fwd c1 bd=" << bd << " tx=" << tx_size << " ct=" << ct;
+                ASSERT_EQ(c2_ref, c2_tst) << "fwd c2 bd=" << bd << " tx=" << tx_size << " ct=" << ct;
+
+                av2_inv_cross_chroma_tx_block_c(c1_ref.data(), c2_ref.data(), tx_size, (CctxType)ct, bd);
+                av2_inv_cross_chroma_tx_block_neon(c1_tst.data(), c2_tst.data(), tx_size, (CctxType)ct, bd);
+                ASSERT_EQ(c1_ref, c1_tst) << "inv c1 bd=" << bd << " tx=" << tx_size << " ct=" << ct;
+                ASSERT_EQ(c2_ref, c2_tst) << "inv c2 bd=" << bd << " tx=" << tx_size << " ct=" << ct;
+            }
+        }
+    }
+}
+
+TEST(Rk3588AsmNeonTest, HighbdQuantizeFpMatchesScalar) {
+    std::mt19937 rng(358803);
+    for (int n : {16, 64, 256, 1024}) {
+        std::vector<int16_t> scan(n), iscan(n);
+        for (int i = 0; i < n; ++i) {
+            scan[i] = static_cast<int16_t>(i);
+        }
+        std::shuffle(scan.begin() + 1, scan.end(), rng);
+        for (int i = 0; i < n; ++i) {
+            iscan[scan[i]] = static_cast<int16_t>(i);
+        }
+
+        for (int log_scale : {0, 1, 2}) {
+            for (int boost : {0, 1}) {
+                for (int mode = 0; mode < 4; ++mode) {
+                    std::vector<tran_low_t> coeff(n, 0);
+                    if (mode == 1) {
+                        for (int i = 0; i < n; ++i)
+                            coeff[i] = static_cast<tran_low_t>(static_cast<int>(rng() % 11) - 5);
+                    } else if (mode == 2) {
+                        for (int i = 0; i < n; ++i)
+                            coeff[i] = (rng() % 5 == 0)
+                                ? static_cast<tran_low_t>(static_cast<int>(rng() % 80001) - 40000)
+                                : 0;
+                    } else if (mode == 3) {
+                        for (int i = 0; i < n; ++i)
+                            coeff[i] = static_cast<tran_low_t>(static_cast<int>(rng() % 400001) - 200000);
+                    }
+                    int32_t zbin[2] = {100, 120};
+                    int32_t round[2] = {static_cast<int32_t>(rng() % 400 + 1),
+                                        static_cast<int32_t>(rng() % 400 + 1)};
+                    int32_t quant[2] = {static_cast<int32_t>(rng() % 200000 + 100),
+                                        static_cast<int32_t>(rng() % 200000 + 100)};
+                    int32_t quant_shift[2] = {1024, 1024};
+                    int32_t dequant[2] = {static_cast<int32_t>(rng() % 1600 + 8),
+                                          static_cast<int32_t>(rng() % 1600 + 8)};
+
+                    std::vector<tran_low_t> q_ref(n, -1), dq_ref(n, -1);
+                    std::vector<tran_low_t> q_tst(n, -2), dq_tst(n, -2);
+                    uint16_t eob_ref = 999, eob_tst = 888;
+
+                    av2_highbd_quantize_fp_c(coeff.data(), n, zbin, round, quant, quant_shift,
+                                             q_ref.data(), dq_ref.data(), dequant, &eob_ref,
+                                             scan.data(), iscan.data(), static_cast<int16_t>(log_scale), boost);
+                    av2_highbd_quantize_fp_neon(coeff.data(), n, zbin, round, quant, quant_shift,
+                                                q_tst.data(), dq_tst.data(), dequant, &eob_tst,
+                                                scan.data(), iscan.data(), static_cast<int16_t>(log_scale), boost);
+                    ASSERT_EQ(eob_ref, eob_tst) << "n=" << n << " ls=" << log_scale << " boost=" << boost << " m=" << mode;
+                    ASSERT_EQ(q_ref, q_tst) << "n=" << n << " ls=" << log_scale << " boost=" << boost << " m=" << mode;
+                    ASSERT_EQ(dq_ref, dq_tst) << "n=" << n << " ls=" << log_scale << " boost=" << boost << " m=" << mode;
+                }
+            }
+        }
+    }
+}
+
+TEST(Rk3588AsmNeonTest, HighbdQuantizeBMatchesScalar) {
+    std::mt19937 rng(358804);
+    for (int n : {16, 64, 256, 1024}) {
+        std::vector<int16_t> scan(n), iscan(n);
+        for (int i = 0; i < n; ++i)
+            scan[i] = static_cast<int16_t>(i);
+        std::shuffle(scan.begin() + 1, scan.end(), rng);
+        for (int i = 0; i < n; ++i)
+            iscan[scan[i]] = static_cast<int16_t>(i);
+
+        for (int log_scale : {0, 1, 2}) {
+            for (int mode = 0; mode < 5; ++mode) {
+                std::vector<tran_low_t> coeff(n, 0);
+                if (mode == 1) {
+                    for (int i = 0; i < n; ++i)
+                        coeff[i] = static_cast<tran_low_t>(static_cast<int>(rng() % 15) - 7);
+                } else if (mode == 2) {
+                    for (int i = 0; i < n; ++i)
+                        coeff[i] = (rng() % 4 == 0)
+                            ? static_cast<tran_low_t>(static_cast<int>(rng() % 60001) - 30000)
+                            : 0;
+                } else if (mode >= 3) {
+                    for (int i = 0; i < n; ++i)
+                        coeff[i] = static_cast<tran_low_t>(static_cast<int>(rng() % 300001) - 150000);
+                }
+
+                // Include negative quant_ptr (used by AV2 quant tables) and zbin==0 fallback check
+                int32_t zbin[2] = {mode == 4 ? 0 : static_cast<int32_t>(rng() % 120 + 2),
+                                   static_cast<int32_t>(rng() % 120 + 2)};
+                int32_t round[2] = {static_cast<int32_t>(rng() % 300 + 1),
+                                    static_cast<int32_t>(rng() % 300 + 1)};
+                int32_t quant[2] = {static_cast<int32_t>(static_cast<int>(rng() % 65535) - 32767),
+                                    static_cast<int32_t>(static_cast<int>(rng() % 65535) - 32767)};
+                int32_t quant_shift[2] = {static_cast<int32_t>(rng() % 32767 + 1),
+                                          static_cast<int32_t>(rng() % 32767 + 1)};
+                int32_t dequant[2] = {static_cast<int32_t>(rng() % 1600 + 8),
+                                      static_cast<int32_t>(rng() % 1600 + 8)};
+
+                std::vector<tran_low_t> q_ref(n, -1), dq_ref(n, -1);
+                std::vector<tran_low_t> q_tst(n, -2), dq_tst(n, -2);
+                uint16_t eob_ref = 999, eob_tst = 888;
+
+                avm_highbd_quantize_b_c(0, coeff.data(), n, zbin, round, quant, quant_shift,
+                                        q_ref.data(), dq_ref.data(), dequant, &eob_ref,
+                                        scan.data(), iscan.data(), log_scale);
+                avm_highbd_quantize_b_neon(0, coeff.data(), n, zbin, round, quant, quant_shift,
+                                           q_tst.data(), dq_tst.data(), dequant, &eob_tst,
+                                           scan.data(), iscan.data(), log_scale);
+                ASSERT_EQ(eob_ref, eob_tst) << "n=" << n << " ls=" << log_scale << " m=" << mode;
+                ASSERT_EQ(q_ref, q_tst) << "n=" << n << " ls=" << log_scale << " m=" << mode;
+                ASSERT_EQ(dq_ref, dq_tst) << "n=" << n << " ls=" << log_scale << " m=" << mode;
+            }
+        }
+    }
+}
+
+TEST(Rk3588AsmNeonTest, HighbdMse16x16MatchesScalar) {
+    std::mt19937 rng(358805);
+    for (int bd : {8, 10, 12}) {
+        const uint16_t mask = static_cast<uint16_t>((1 << bd) - 1);
+        for (int stride_s : {16, 23, 64}) {
+            for (int stride_r : {16, 31, 48}) {
+                std::vector<uint16_t> src(16 * stride_s), ref(16 * stride_r);
+                for (int trial = 0; trial < 8; ++trial) {
+                    for (auto &x : src)
+                        x = static_cast<uint16_t>(rng() & mask);
+                    for (auto &x : ref)
+                        x = static_cast<uint16_t>(rng() & mask);
+                    if (trial == 0) {
+                        std::fill(src.begin(), src.end(), mask);
+                        std::fill(ref.begin(), ref.end(), 0);
+                    }
+                    uint32_t sse_ref = 0, sse_tst = 0;
+                    const uint32_t mse_ref =
+                        avm_highbd_8_mse16x16_c(src.data(), stride_s, ref.data(), stride_r, &sse_ref);
+                    const uint32_t mse_tst =
+                        avm_highbd_8_mse16x16_neon(src.data(), stride_s, ref.data(), stride_r, &sse_tst);
+                    ASSERT_EQ(sse_ref, sse_tst) << "bd=" << bd << " trial=" << trial;
+                    ASSERT_EQ(mse_ref, mse_tst) << "bd=" << bd << " trial=" << trial;
+                }
+            }
+        }
+    }
+}
+
+TEST(Rk3588AsmNeonTest, GdfRdoErrorUnitMatchesScalar) {
+    std::mt19937 rng(358806);
+    constexpr int kRecStride = 137;
+    constexpr int kOrgStride = 141;
+    constexpr int kErrStride = 133;
+    constexpr int kMaxH = 19;
+    std::vector<uint16_t> rec(kMaxH * kRecStride);
+    std::vector<uint16_t> org(kMaxH * kOrgStride);
+    std::vector<int16_t> err(kMaxH * kErrStride);
+
+    for (int pxl_max : {255, 1023, 4095}) {
+        for (int err_shift : {0, 1, 4, 7}) {
+            for (int w : {1, 4, 7, 8, 9, 15, 16, 23, 64, 128}) {
+                for (int h : {1, 4, 13}) {
+                    for (int with_rec : {0, 1}) {
+                        for (auto &x : rec)
+                            x = static_cast<uint16_t>(rng() % (pxl_max + 1));
+                        for (auto &x : org)
+                            x = static_cast<uint16_t>(rng() % (pxl_max + 1));
+                        for (auto &x : err)
+                            x = static_cast<int16_t>(static_cast<int>(rng() % 65535) - 32767);
+                        err[0] = 0;
+                        err[1] = 32767;
+                        err[2] = -32767;
+
+                        int64_t rec_ref = 12345, rec_tst = 12345;
+                        int64_t flg_ref[GDF_RDO_SCALE_NUM] = {10, 20, 30, 40};
+                        int64_t flg_tst[GDF_RDO_SCALE_NUM] = {10, 20, 30, 40};
+
+                        gdf_rdo_error_unit_c(rec.data(), kRecStride, org.data(), kOrgStride,
+                                             err.data(), kErrStride, err_shift, pxl_max, h, w,
+                                             with_rec ? &rec_ref : nullptr, flg_ref);
+                        gdf_rdo_error_unit_neon(rec.data(), kRecStride, org.data(), kOrgStride,
+                                                err.data(), kErrStride, err_shift, pxl_max, h, w,
+                                                with_rec ? &rec_tst : nullptr, flg_tst);
+                        ASSERT_EQ(rec_ref, rec_tst) << "pxl_max=" << pxl_max << " shift=" << err_shift << " w=" << w << " h=" << h;
+                        for (int s = 0; s < GDF_RDO_SCALE_NUM; ++s) {
+                            ASSERT_EQ(flg_ref[s], flg_tst[s])
+                                << "s=" << s << " pxl_max=" << pxl_max << " shift=" << err_shift << " w=" << w << " h=" << h;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+#endif // HAVE_NEON
