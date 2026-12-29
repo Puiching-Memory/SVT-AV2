@@ -115,6 +115,80 @@ TEST(Rk3588AsmNeonTest, InvTxfmLbdMatchesScalar) {
     }
 }
 
+TEST(Rk3588AsmNeonTest, InvTxfmBd8MatchesScalar) {
+    svt_aom_setup_rtcd_internal(svt_aom_get_cpu_flags_to_use());
+    std::mt19937 rng(358811);
+    constexpr int kStride = 96;
+    std::vector<int16_t> resi(MAX_TX_SIZE * MAX_TX_SIZE);
+    std::vector<tran_low_t> coeff(MAX_TX_SQUARE);
+    std::vector<uint16_t> dst_ref(MAX_TX_SIZE * kStride);
+    std::vector<uint16_t> dst_tst(MAX_TX_SIZE * kStride);
+
+    for (int tx_size = 0; tx_size < TX_SIZES_ALL; ++tx_size) {
+        const int w = tx_size_wide[tx_size];
+        const int h = tx_size_high[tx_size];
+        const int max_eob = av2_get_max_eob((TX_SIZE)tx_size);
+        for (int tx_type = 0; tx_type < PRIMARY_TX_TYPES; ++tx_type) {
+            if (!is_valid_tx_combo((TX_SIZE)tx_size, (PRIMARY_TX_TYPE)tx_type))
+                continue;
+            for (int use_ddt = 0; use_ddt <= 1; ++use_ddt) {
+                for (int trial = 0; trial < 2; ++trial) {
+                    for (int i = 0; i < w * h; ++i) {
+                        resi[i] = (trial == 0)
+                            ? static_cast<int16_t>(static_cast<int>(rng() % 511) - 255)
+                            : static_cast<int16_t>((rng() & 1) ? 255 : -255);
+                    }
+                    std::fill(coeff.begin(), coeff.end(), 0);
+                    TxfmParam param = {};
+                    param.tx_size = (TX_SIZE)tx_size;
+                    param.primary_tx_type = (PRIMARY_TX_TYPE)tx_type;
+                    param.bd = 8;
+                    param.lossless = 0;
+                    param.use_ddt = use_ddt;
+                    param.is_inter = use_ddt;
+                    param.eob = max_eob;
+
+                    fwd_txfm_c(resi.data(), coeff.data(), w, &param);
+                    for (auto &px : dst_ref)
+                        px = static_cast<uint16_t>(rng() & 0xff);
+                    dst_tst = dst_ref;
+
+                    inv_txfm_c(coeff.data(), dst_ref.data(), kStride, &param);
+                    inv_txfm_neon(coeff.data(), dst_tst.data(), kStride, &param);
+                    ASSERT_EQ(dst_ref, dst_tst)
+                        << "tx_size=" << tx_size << " tx_type=" << tx_type
+                        << " use_ddt=" << use_ddt << " trial=" << trial;
+                }
+            }
+        }
+    }
+
+    // 10-bit and lossless fallback paths
+    for (int bd : {8, 10}) {
+        for (int lossless : {0, 1}) {
+            if (bd == 8 && lossless == 0)
+                continue;
+            for (int i = 0; i < 16; ++i)
+                resi[i] = static_cast<int16_t>(static_cast<int>(rng() % 511) - 255);
+            std::fill(coeff.begin(), coeff.end(), 0);
+            TxfmParam param = {};
+            param.tx_size = TX_4X4;
+            param.primary_tx_type = DCT_DCT;
+            param.bd = bd;
+            param.lossless = lossless;
+            param.eob = 16;
+            fwd_txfm_c(resi.data(), coeff.data(), 4, &param);
+            const uint16_t mask = static_cast<uint16_t>((1 << bd) - 1);
+            for (auto &px : dst_ref)
+                px = static_cast<uint16_t>(rng() & mask);
+            dst_tst = dst_ref;
+            inv_txfm_c(coeff.data(), dst_ref.data(), kStride, &param);
+            inv_txfm_neon(coeff.data(), dst_tst.data(), kStride, &param);
+            ASSERT_EQ(dst_ref, dst_tst) << "bd=" << bd << " lossless=" << lossless;
+        }
+    }
+}
+
 TEST(Rk3588AsmNeonTest, CrossChromaTxMatchesScalar) {
     std::mt19937 rng(358802);
     for (int bd : {8, 10}) {

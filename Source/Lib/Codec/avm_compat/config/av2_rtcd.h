@@ -964,6 +964,7 @@ RTCD_EXTERN void (*inv_stxfm)(tran_low_t* src, tran_low_t* dst, const PREDICTION
 
 void inv_txfm_c(const tran_low_t* input, uint16_t* dest, int stride, const TxfmParam* txfm_param);
 void inv_txfm_avx2(const tran_low_t* input, uint16_t* dest, int stride, const TxfmParam* txfm_param);
+void inv_txfm_neon(const tran_low_t* input, uint16_t* dest, int stride, const TxfmParam* txfm_param);
 RTCD_EXTERN void (*inv_txfm)(const tran_low_t* input, uint16_t* dest, int stride, const TxfmParam* txfm_param);
 
 void inv_txfm_lbd_c(const tran_low_t* input, uint8_t* dest, int stride, const TxfmParam* txfm_param);

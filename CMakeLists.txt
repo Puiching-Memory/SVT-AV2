@@ -288,9 +288,13 @@ if(SVT_INTERNAL_PGO_USE)
         set(PGO_COMPILER_FLAGS "-fprofile-use=${SVT_AV2_PGO_DIR}")
         set(PGO_LINKER_FLAGS "-fprofile-use=${SVT_AV2_PGO_DIR}")
         if (CMAKE_C_COMPILER_ID STREQUAL "GNU") # GCC
-            # We want unprofiled code optimised for speed, not size, so we mark the profiling data as "partial".
-            set(PGO_COMPILER_FLAGS "${PGO_COMPILER_FLAGS} -fprofile-correction -fprofile-partial-training")
-            set(PGO_LINKER_FLAGS "${PGO_LINKER_FLAGS} -fprofile-correction -fprofile-partial-training")
+            # -fprofile-partial-training requires GCC 10+; keep GCC 9.4 (e.g. RK3588) working cleanly.
+            set(PGO_COMPILER_FLAGS "${PGO_COMPILER_FLAGS} -fprofile-correction")
+            set(PGO_LINKER_FLAGS "${PGO_LINKER_FLAGS} -fprofile-correction")
+            if (CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 10.0)
+                set(PGO_COMPILER_FLAGS "${PGO_COMPILER_FLAGS} -fprofile-partial-training")
+                set(PGO_LINKER_FLAGS "${PGO_LINKER_FLAGS} -fprofile-partial-training")
+            endif()
         endif()
     endif()
 elseif(SVT_INTERNAL_PGO_GENERATE)

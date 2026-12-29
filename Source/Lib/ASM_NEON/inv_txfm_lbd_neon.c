@@ -9,6 +9,7 @@
  * the PATENTS file, you can obtain it at https://www.aomedia.org/license/patent-license.
  */
 
+#include <arm_neon.h>
 #include <assert.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -153,13 +154,8 @@ static inline void inv_txfm_1d_neon(const int16_t* src, int16_t* dst, int size, 
     }
 }
 
-void inv_txfm_lbd_neon(const tran_low_t* input, uint8_t* dest, int stride, const TxfmParam* txfm_param) {
-    if (txfm_param->lossless) {
-        assert(txfm_param->primary_tx_type == DCT_DCT);
-        av2_iwht4x4_add_lbd(input, dest, stride, txfm_param->eob, txfm_param->bd);
-        return;
-    }
-
+static inline void inv_txfm_8bit_core_neon(const tran_low_t* input, int16_t* buf0, int* out_w, int* out_h, int* out_txw,
+                                           int* out_txh, const TxfmParam* txfm_param) {
     pthread_once(&g_itx_tables_once, init_itx_tables_once);
 
     const TX_SIZE         tx_size         = txfm_param->tx_size;
@@ -188,7 +184,6 @@ void inv_txfm_lbd_neon(const tran_low_t* input, uint8_t* dest, int stride, const
     const int shift_1st = inv_tx_shift[tx_size][0];
     const int shift_2nd = inv_tx_shift[tx_size][1];
 
-    DECLARE_ALIGNED(16, int16_t, buf0[1024]);
     DECLARE_ALIGNED(16, int16_t, buf1[1024]);
 
     // 1. Scale (optional 1/sqrt(2)) + clamp int32 -> int16 [-32768, 32767]
@@ -206,6 +201,71 @@ void inv_txfm_lbd_neon(const tran_low_t* input, uint8_t* dest, int stride, const
     // 5. Pass 2: 1D col transform along `height`, vectorized across `width` lines
     //    Outputs row-major residuals clamped to [-256, 255] directly into buf0.
     inv_txfm_1d_neon(buf1, buf0, height, width, shift_2nd, -256, 255, tx_type_col);
+
+    *out_w   = width;
+    *out_h   = height;
+    *out_txw = txw;
+    *out_txh = txh;
+}
+
+static inline void add_res_row_u16_bd8_neon(const int16_t* res, uint16_t* dst, int width, int dup_x) {
+    const int32x4_t vzero = vdupq_n_s32(0);
+    const int32x4_t vmax  = vdupq_n_s32(255);
+    if (!dup_x) {
+        for (int x = 0; x < width; x += 4) {
+            const int32x4_t r = vmovl_s16(vld1_s16(res + x));
+            const int32x4_t d = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(dst + x)));
+            const int32x4_t s = vminq_s32(vmaxq_s32(vaddq_s32(d, r), vzero), vmax);
+            vst1_u16(dst + x, vqmovun_s32(s));
+        }
+    } else {
+        for (int x = 0; x < width; x += 4) {
+            const int16x4_t r4 = vld1_s16(res + x);
+            const int32x4_t r0 = vmovl_s16(vzip1_s16(r4, r4));
+            const int32x4_t r1 = vmovl_s16(vzip2_s16(r4, r4));
+            const int32x4_t d0 = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(dst + 2 * x)));
+            const int32x4_t d1 = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(dst + 2 * x + 4)));
+            vst1_u16(dst + 2 * x, vqmovun_s32(vminq_s32(vmaxq_s32(vaddq_s32(d0, r0), vzero), vmax)));
+            vst1_u16(dst + 2 * x + 4, vqmovun_s32(vminq_s32(vmaxq_s32(vaddq_s32(d1, r1), vzero), vmax)));
+        }
+    }
+}
+
+void inv_txfm_neon(const tran_low_t* input, uint16_t* dest, int stride, const TxfmParam* txfm_param) {
+    if (txfm_param->lossless || txfm_param->bd != 8) {
+        inv_txfm_c(input, dest, stride, txfm_param);
+        return;
+    }
+
+    DECLARE_ALIGNED(16, int16_t, buf0[1024]);
+    int width, height, txw, txh;
+    inv_txfm_8bit_core_neon(input, buf0, &width, &height, &txw, &txh, txfm_param);
+
+    const int dup_x = width < txw;
+    const int dup_y = height < txh;
+    if (!dup_y) {
+        for (int y = 0; y < height; ++y) {
+            add_res_row_u16_bd8_neon(buf0 + y * width, dest + y * stride, width, dup_x);
+        }
+    } else {
+        for (int y = 0; y < height; ++y) {
+            const int16_t* const row = buf0 + y * width;
+            add_res_row_u16_bd8_neon(row, dest + (2 * y) * stride, width, dup_x);
+            add_res_row_u16_bd8_neon(row, dest + (2 * y + 1) * stride, width, dup_x);
+        }
+    }
+}
+
+void inv_txfm_lbd_neon(const tran_low_t* input, uint8_t* dest, int stride, const TxfmParam* txfm_param) {
+    if (txfm_param->lossless) {
+        assert(txfm_param->primary_tx_type == DCT_DCT);
+        av2_iwht4x4_add_lbd(input, dest, stride, txfm_param->eob, txfm_param->bd);
+        return;
+    }
+
+    DECLARE_ALIGNED(16, int16_t, buf0[1024]);
+    int width, height, txw, txh;
+    inv_txfm_8bit_core_neon(input, buf0, &width, &height, &txw, &txh, txfm_param);
 
     // 6. Add residuals to 8-bit dest and clip [0, 255] (with 64-wide/tall doubling if needed)
     svt_itx_add_lbd_asm(buf0, dest, stride, width, height, width < txw, height < txh);

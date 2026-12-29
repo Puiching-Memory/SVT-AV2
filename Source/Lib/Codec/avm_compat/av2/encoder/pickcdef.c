@@ -13,6 +13,9 @@
 
 #include <math.h>
 #include <string.h>
+#if HAVE_NEON && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "common_dsp_rtcd.h"
 
@@ -128,50 +131,181 @@ static uint64_t search_one(int* lev, int nb_strengths, uint64_t mse[][TOTAL_STRE
    already selected nb_strengths options. */
 static uint64_t search_one_dual(int* lev0, int* lev1, int nb_strengths, uint64_t (**mse)[TOTAL_STRENGTHS], int sb_count,
                                 const int (*cand)[TOTAL_STRENGTHS], const int* ncand) {
-    uint64_t tot_mse[TOTAL_STRENGTHS][TOTAL_STRENGTHS];
-    int      i, a, b;
-    uint64_t best_tot_mse = (uint64_t)1 << 63;
-    int      best_id0     = 0;
-    int      best_id1     = 0;
-    for (a = 0; a < ncand[0]; a++) {
-        for (b = 0; b < ncand[1]; b++) {
-            tot_mse[cand[0][a]][cand[1][b]] = 0;
+    const int n0 = ncand[0];
+    const int n1 = ncand[1];
+    if (n0 <= 0 || n1 <= 0) {
+        lev0[nb_strengths] = 0;
+        lev1[nb_strengths] = 0;
+        return (uint64_t)1 << 63;
+    }
+
+    const int* const cand0        = cand[0];
+    const int* const cand1        = cand[1];
+    uint64_t         best_tot_mse = (uint64_t)1 << 63;
+    int              best_id0     = 0;
+    int              best_id1     = 0;
+
+    /* With no previously selected strengths, best_mse = 2^63 never clamps real
+       SB MSE sums, so the luma and chroma totals are separable in O(sb*(n0+n1))
+       while preserving exact strict-'<' lexicographic tie-breaking. */
+    if (nb_strengths == 0) {
+        uint64_t sum0[TOTAL_STRENGTHS];
+        uint64_t sum1[TOTAL_STRENGTHS];
+        int      overflow = 0;
+        memset(sum0, 0, (size_t)n0 * sizeof(sum0[0]));
+        memset(sum1, 0, (size_t)n1 * sizeof(sum1[0]));
+        for (int i = 0; i < sb_count; i++) {
+            const uint64_t* const m0_row = mse[0][i];
+            const uint64_t* const m1_row = mse[1][i];
+            uint64_t              max0   = 0;
+            uint64_t              max1   = 0;
+            for (int a = 0; a < n0; a++) {
+                const uint64_t v = m0_row[cand0[a]];
+                sum0[a] += v;
+                if (v > max0) {
+                    max0 = v;
+                }
+            }
+            for (int b = 0; b < n1; b++) {
+                const uint64_t v = m1_row[cand1[b]];
+                sum1[b] += v;
+                if (v > max1) {
+                    max1 = v;
+                }
+            }
+            if (max0 >= ((uint64_t)1 << 62) || max1 >= ((uint64_t)1 << 62)) {
+                overflow = 1;
+                break;
+            }
+        }
+        if (!overflow) {
+            uint64_t best0 = UINT64_MAX;
+            uint64_t best1 = UINT64_MAX;
+            int      id0   = cand0[0];
+            int      id1   = cand1[0];
+            for (int a = 0; a < n0; a++) {
+                if (sum0[a] < best0) {
+                    best0 = sum0[a];
+                    id0   = cand0[a];
+                }
+            }
+            for (int b = 0; b < n1; b++) {
+                if (sum1[b] < best1) {
+                    best1 = sum1[b];
+                    id1   = cand1[b];
+                }
+            }
+            if (best0 <= best_tot_mse && best1 < best_tot_mse - best0) {
+                best_tot_mse = best0 + best1;
+                best_id0     = id0;
+                best_id1     = id1;
+            }
+            lev0[nb_strengths] = best_id0;
+            lev1[nb_strengths] = best_id1;
+            return best_tot_mse;
         }
     }
-    for (i = 0; i < sb_count; i++) {
-        int      gi;
-        uint64_t best_mse = (uint64_t)1 << 63;
+
+    enum { MAX_STRIDE = (TOTAL_STRENGTHS + 3) & ~3 };
+    const int n1_pad = (n1 + 3) & ~3;
+    uint64_t  tot_mse[TOTAL_STRENGTHS * MAX_STRIDE];
+    uint64_t  row_add[TOTAL_STRENGTHS];
+    memset(row_add, 0, (size_t)n0 * sizeof(row_add[0]));
+    memset(tot_mse, 0, (size_t)(n0 * n1_pad) * sizeof(tot_mse[0]));
+
+    for (int i = 0; i < sb_count; i++) {
+        const uint64_t* const m0_row   = mse[0][i];
+        const uint64_t* const m1_row   = mse[1][i];
+        uint64_t              best_mse = (uint64_t)1 << 63;
         /* Find best mse among already selected options. */
-        for (gi = 0; gi < nb_strengths; gi++) {
-            uint64_t curr = mse[0][i][lev0[gi]];
-            curr += mse[1][i][lev1[gi]];
+        for (int gi = 0; gi < nb_strengths; gi++) {
+            const uint64_t curr = m0_row[lev0[gi]] + m1_row[lev1[gi]];
             if (curr < best_mse) {
                 best_mse = curr;
             }
         }
-        /* Find best mse when adding each searched option pair. */
-        for (a = 0; a < ncand[0]; a++) {
-            const int j = cand[0][a];
-            for (b = 0; b < ncand[1]; b++) {
-                const int k    = cand[1][b];
-                uint64_t  best = best_mse;
-                uint64_t  curr = mse[0][i][j];
-                curr += mse[1][i][k];
-                if (curr < best) {
-                    best = curr;
+
+        /* Gather chroma MSEs once per SB and find min_m1 so any luma candidate
+           with m0 + min_m1 >= best_mse skips the entire b loop exactly. */
+        uint32_t  m1_u32[MAX_STRIDE];
+        uint64_t  m1_u64[MAX_STRIDE];
+        const int use_u32 = (best_mse <= UINT32_MAX);
+        uint64_t  min_m1  = best_mse;
+        if (use_u32) {
+            uint32_t min32 = (uint32_t)best_mse;
+            for (int b = 0; b < n1; b++) {
+                const uint64_t v   = m1_row[cand1[b]];
+                const uint32_t v32 = (uint32_t)(v < best_mse ? v : best_mse);
+                m1_u32[b]          = v32;
+                if (v32 < min32) {
+                    min32 = v32;
                 }
-                tot_mse[j][k] += best;
+            }
+            for (int b = n1; b < n1_pad; b++) {
+                m1_u32[b] = 0;
+            }
+            min_m1 = min32;
+        } else {
+            for (int b = 0; b < n1; b++) {
+                const uint64_t v = m1_row[cand1[b]];
+                m1_u64[b]        = v;
+                if (v < min_m1) {
+                    min_m1 = v;
+                }
+            }
+        }
+        const uint64_t thresh0 = best_mse - min_m1;
+
+        for (int a = 0; a < n0; a++) {
+            const uint64_t m0 = m0_row[cand0[a]];
+            if (m0 >= thresh0) {
+                /* m0 + m1[b] >= m0 + min_m1 >= best_mse for every b. */
+                row_add[a] += best_mse;
+                continue;
+            }
+
+            /* min(best_mse, m0 + m1[b]) == m0 + min(best_mse - m0, m1[b]). */
+            const uint64_t  rem = best_mse - m0;
+            uint64_t* const dst = tot_mse + a * n1_pad;
+            row_add[a] += m0;
+
+            if (use_u32) {
+#if HAVE_NEON && defined(__aarch64__)
+                const uint32x4_t vrem = vdupq_n_u32((uint32_t)rem);
+                for (int b = 0; b < n1; b += 4) {
+                    const uint32x4_t vm1 = vld1q_u32(&m1_u32[b]);
+                    const uint32x4_t vmn = vminq_u32(vrem, vm1);
+                    const uint64x2_t d0  = vaddw_u32(vld1q_u64(&dst[b]), vget_low_u32(vmn));
+                    const uint64x2_t d1  = vaddw_high_u32(vld1q_u64(&dst[b + 2]), vmn);
+                    vst1q_u64(&dst[b], d0);
+                    vst1q_u64(&dst[b + 2], d1);
+                }
+#else
+                const uint32_t rem32 = (uint32_t)rem;
+                for (int b = 0; b < n1; b++) {
+                    const uint32_t v = m1_u32[b];
+                    dst[b] += v < rem32 ? v : rem32;
+                }
+#endif
+            } else {
+                for (int b = 0; b < n1; b++) {
+                    const uint64_t v = m1_u64[b];
+                    dst[b] += v < rem ? v : rem;
+                }
             }
         }
     }
-    for (a = 0; a < ncand[0]; a++) {
-        const int j = cand[0][a];
-        for (b = 0; b < ncand[1]; b++) {
-            const int k = cand[1][b];
-            if (tot_mse[j][k] < best_tot_mse) {
-                best_tot_mse = tot_mse[j][k];
+
+    for (int a = 0; a < n0; a++) {
+        const int             j    = cand0[a];
+        const uint64_t        base = row_add[a];
+        const uint64_t* const row  = tot_mse + a * n1_pad;
+        for (int b = 0; b < n1; b++) {
+            const uint64_t total = base + row[b];
+            if (total < best_tot_mse) {
+                best_tot_mse = total;
                 best_id0     = j;
-                best_id1     = k;
+                best_id1     = cand1[b];
             }
         }
     }

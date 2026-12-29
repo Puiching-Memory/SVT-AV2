@@ -2328,7 +2328,7 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
     SET_ONLY_C(av2_lossless_inv_idtx_add, av2_lossless_inv_idtx_add_c);
     SET_ONLY_C(av2_lossless_inv_idtx_add_lbd, av2_lossless_inv_idtx_add_lbd_c);
     SET_ONLY_C(inv_stxfm, inv_stxfm_c);
-    SET_ONLY_C(inv_txfm, inv_txfm_c);
+    SET_NEON(inv_txfm, inv_txfm_c, inv_txfm_neon);
     SET_NEON(inv_txfm_lbd, inv_txfm_lbd_c, inv_txfm_lbd_neon);
     SET_NEON(av2_wienerns_stats_batch, av2_wienerns_stats_batch_c, av2_wienerns_stats_batch_neon);
     SET_NEON(av2_wienerns_gather_features_1x16, av2_wienerns_gather_features_1x16_c, av2_wienerns_gather_features_1x16_neon);
