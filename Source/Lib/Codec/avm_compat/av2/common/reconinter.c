@@ -5750,16 +5750,19 @@ static void build_inter_predictors_sub8x8_lbd(const AV2_COMMON *cm, MACROBLOCKD 
   xd->mb_to_right_edge = mb_to_right_edge_start;
 }
 
-// 8-bit version of build_inter_predictors_8x8_and_bigger(), with the same samples at bd = 8
-static void build_inter_predictors_8x8_and_bigger_lbd(const AV2_COMMON *cm, MACROBLOCKD *xd, int plane,
-                                                      MB_MODE_INFO *mi, const BufferSetLbd *dst_orig,
-                                                      int build_for_decode, int bw, int bh,
-                                                      int mi_x, int mi_y, MV mi_mv[2],
-                                                      CalcSubpelParamsLbdFunc calc_subpel_params_func,
-                                                      uint8_t *dst, int dst_stride, int pu_width, int pu_height,
-                                                      int_mv *mv_refined,
-                                                      REFINEMV_SUBMB_INFO *block_refinemv_subinfo,
-                                                      int *opfl_vxy_bufs, const struct buf_2d_lbd pre_lbd[2]) {
+extern void av2_enc_calc_subpel_params_lbd(const MV *const src_mv, InterPredParams *const inter_pred_params,
+                                           MACROBLOCKD *xd, int mi_x, int mi_y, int ref, int use_optflow_refinement,
+                                           const struct buf_2d_lbd *pre_lbd, const uint8_t **pre,
+                                           SubpelParams *subpel_params, int *src_stride);
+
+// Slow/general 8-bit inter predictor (RefineMV, OPFL, Warp, TIP, BACP, masked compound, BAWP).
+// Kept out-of-line so the common simple-translation path keeps a tiny stack frame.
+static NOINLINE void build_inter_predictors_8x8_and_bigger_lbd_slow(
+    const AV2_COMMON *cm, MACROBLOCKD *xd, int plane, MB_MODE_INFO *mi, const BufferSetLbd *dst_orig,
+    int build_for_decode, int bw, int bh, int mi_x, int mi_y, MV mi_mv[2],
+    CalcSubpelParamsLbdFunc calc_subpel_params_func, uint8_t *dst, int dst_stride, int pu_width, int pu_height,
+    int_mv *mv_refined, REFINEMV_SUBMB_INFO *block_refinemv_subinfo, int *opfl_vxy_bufs,
+    const struct buf_2d_lbd pre_lbd[2]) {
     // In case of chroma, even for 4xN and Nx4 blocks, single prediction is used.
     int singleref_for_compound = plane && has_second_ref(mi) &&
         is_thin_4xn_nx4_block(mi->sb_type[xd->tree_type == CHROMA_PART]);
@@ -6195,6 +6198,103 @@ static void build_inter_predictors_8x8_and_bigger_lbd(const AV2_COMMON *cm, MACR
                                           &pre_lbd[ref],
                                           calc_subpel_params_func);
     }
+}
+
+// 8-bit version of build_inter_predictors_8x8_and_bigger(), with the same samples at bd = 8.
+// Fast-paths standard unscaled simple-translation blocks directly into av2_convolve_2d_facade_lbd().
+static void build_inter_predictors_8x8_and_bigger_lbd(const AV2_COMMON *cm, MACROBLOCKD *xd, int plane,
+                                                      MB_MODE_INFO *mi, const BufferSetLbd *dst_orig,
+                                                      int build_for_decode, int bw, int bh,
+                                                      int mi_x, int mi_y, MV mi_mv[2],
+                                                      CalcSubpelParamsLbdFunc calc_subpel_params_func,
+                                                      uint8_t *dst, int dst_stride, int pu_width, int pu_height,
+                                                      int_mv *mv_refined,
+                                                      REFINEMV_SUBMB_INFO *block_refinemv_subinfo,
+                                                      int *opfl_vxy_bufs, const struct buf_2d_lbd pre_lbd[2]) {
+    const int tip_ref_frame = is_tip_ref_frame(mi->ref_frame[0]);
+    if (!tip_ref_frame && xd != NULL && !mi->refinemv_flag && !mi->use_intrabc[0] &&
+        mi->motion_mode == SIMPLE_TRANSLATION && mi->bawp_flag[0] <= 0 &&
+        calc_subpel_params_func == av2_enc_calc_subpel_params_lbd) {
+        const int singleref_for_compound =
+            plane && has_second_ref(mi) && is_thin_4xn_nx4_block(mi->sb_type[xd->tree_type == CHROMA_PART]);
+        const int is_compound = !singleref_for_compound && has_second_ref(mi);
+        int       fast_ok     = (!is_compound || !is_masked_compound_type(mi->interinter_comp.type)) &&
+            !is_global_mv_block(mi, xd->global_motion[mi->ref_frame[0]].wmtype) &&
+            !av2_is_scaled(xd->block_ref_scale_factors[0]);
+        if (fast_ok && is_compound) {
+            fast_ok = !is_global_mv_block(mi, xd->global_motion[mi->ref_frame[1]].wmtype) &&
+                !av2_is_scaled(xd->block_ref_scale_factors[1]) &&
+                !(use_border_aware_compound(cm, xd, mi) && mi->cwp_idx == CWP_EQUAL &&
+                  cm->features.enable_imp_msk_bld);
+        }
+        if (fast_ok) {
+            int use_optflow = is_optflow_refinement_enabled(cm, xd, mi, plane, 0);
+            use_optflow     = svt_md_use_opfl(xd, use_optflow);
+            if (!use_optflow) {
+                struct macroblockd_plane *const pd        = &xd->plane[plane];
+                const int                       ss_x      = pd->subsampling_x;
+                const int                       ss_y      = pd->subsampling_y;
+                const int                       mi_row    = -xd->mb_to_top_edge >> MI_SUBPEL_SIZE_LOG2;
+                const int                       mi_col    = -xd->mb_to_left_edge >> MI_SUBPEL_SIZE_LOG2;
+                const int                       row_start = plane ? (mi->chroma_ref_info.mi_row_chroma_base - mi_row) : 0;
+                const int                       col_start = plane ? (mi->chroma_ref_info.mi_col_chroma_base - mi_col) : 0;
+                const int                       pre_x     = (mi_x + MI_SIZE * col_start) >> ss_x;
+                const int                       pre_y     = (mi_y + MI_SIZE * row_start) >> ss_y;
+                const InterpFilterParams       *interp_filters[2] = {
+                    av2_get_interp_filter_params_with_block_size(mi->interp_fltr, bw),
+                    av2_get_interp_filter_params_with_block_size(mi->interp_fltr, bh),
+                };
+                for (int ref = 0; ref <= is_compound; ++ref) {
+                    const MV mv_1_16th = convert_mv_to_1_16th_pel(&mi_mv[ref]);
+                    const MV mv_q4 =
+                        clamp_mv_to_umv_border_sb(xd, &mv_1_16th, pu_width, pu_height, 1, ss_x, ss_y);
+                    const int            pos_x = (pre_x << SUBPEL_BITS) + mv_q4.col;
+                    const int            pos_y = (pre_y << SUBPEL_BITS) + mv_q4.row;
+                    const uint8_t *const src =
+                        pre_lbd[ref].buf0 + (pos_y >> SUBPEL_BITS) * pre_lbd[ref].stride + (pos_x >> SUBPEL_BITS);
+                    ConvolveParams conv_params =
+                        get_conv_params_no_round(ref, plane, xd->tmp_conv_dst, MAX_SB_SIZE, is_compound, xd->bd);
+                    if (ref == 1 && conv_params.do_average == 1 && get_cwp_idx(mi) != CWP_EQUAL) {
+                        const int8_t weight    = get_cwp_idx(mi);
+                        conv_params.fwd_offset = weight;
+                        conv_params.bck_offset = (1 << CWP_WEIGHT_BITS) - weight;
+                    }
+                    av2_convolve_2d_facade_lbd(src,
+                                               pre_lbd[ref].stride,
+                                               dst,
+                                               dst_stride,
+                                               bw,
+                                               bh,
+                                               interp_filters,
+                                               mv_q4.col & SUBPEL_MASK,
+                                               mv_q4.row & SUBPEL_MASK,
+                                               &conv_params);
+                }
+                return;
+            }
+        }
+    }
+
+    build_inter_predictors_8x8_and_bigger_lbd_slow(cm,
+                                                   xd,
+                                                   plane,
+                                                   mi,
+                                                   dst_orig,
+                                                   build_for_decode,
+                                                   bw,
+                                                   bh,
+                                                   mi_x,
+                                                   mi_y,
+                                                   mi_mv,
+                                                   calc_subpel_params_func,
+                                                   dst,
+                                                   dst_stride,
+                                                   pu_width,
+                                                   pu_height,
+                                                   mv_refined,
+                                                   block_refinemv_subinfo,
+                                                   opfl_vxy_bufs,
+                                                   pre_lbd);
 }
 
 // 8-bit version of build_inter_predictors_8x8_and_bigger_facade(): the prediction goes to dst

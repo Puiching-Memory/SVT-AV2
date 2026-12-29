@@ -143,6 +143,13 @@ with `-DSVT_AV2_DOTPROD_ASM=OFF -DENABLE_ARM_CRC32=OFF`.
    - Dispatches `inv_txfm` (`uint16_t` recon buffers at 8-bit depth) to
      `inv_txfm_neon` (`inv_txfm_lbd_neon.c`), eliminating the scalar
      `inv_txfm_dct2_size32_c` fallback across all presets (100% bit-exact).
+   - Streamlines 8-bit inter-prediction dispatch (`convolve2.c`, `reconinter.c`,
+     `tip.c`, `variance.c`): splits heavy RefineMV/BACP/Warp stack buffers into
+     `NOINLINE` cold helpers (shrinking `build_inter_predictors_8x8_and_bigger_lbd`
+     to a 320-byte stack frame on simple translation), bypasses `convolve_lbd_split`
+     for power-of-2 widths `<= 128`, trims horizontal work in `avm_upsampled_pred_c`
+     to active vertical taps (`height + 1/3/5/7`), and vectorizes
+     `avm_comp_avg_upsampled_pred_c` with `vrhaddq_u8`/`vrhadd_u8`.
 3. **Pipeline concurrency**:
    - Signals `frame_context_updated` early and enables opportunistic non-blocking
      `tip_first` scheduling (`pic_demux_results.h`, `rest_process.c`,
@@ -187,8 +194,8 @@ and verified by `SvtAv2UnitTests` and full-stream `cmp` checks on RK3588.
 | `highbd_mse_neon.S` | `avm_highbd_8_mse16x16_neon` | 16×16 high-bit-depth MSE/SSE |
 | `fwd_txfm_neon.S` | `svt_fwd_txfm_dct2_size32_col_asm`, `svt_fwd_txfm_dct2_size32_row_asm` | 32-pt forward DCT-2 col/row passes (eliminates GCC 9.4's 18,510-insn / 2,579-spill expansion down to 976 insns / 54 stack ops) |
 | `cdef_filter_neon.S` | `svt_cdef_filter_{8xh,4xh}_{pri_sec,pri}_asm` | Zero-spill 16-bit CDEF primary and primary+secondary block filters (`av2_cdef_filter_16_{0,1}_neon`) |
-| `gdf_neon.S` | `svt_gdf_rdo_error_unit_8x_asm` | Zero-spill 64-bit `smlal` accumulation for `gdf_rdo_error_unit_neon` |
-| `trellis_decide.S` | `svt_tcq_decide8` | Trellis-coded quantization (TCQ) 8-state decision step |
+| `gdf_neon.S` (+ `gdf_block_neon.c`) | `svt_gdf_rdo_error_unit_8x_asm`, `svt_gdf_inference_unit_2row_asm` | Zero-spill 64-bit `smlal` RDO error accumulation and 2-row fused GDF inference sharing 2× vertically subsampled `cls`/`lap`, bias, and LUT/weight loads across row pairs |
+| `trellis_decide.S` (+ `trellis_quant_neon.c`) | `svt_tcq_decide8`, `svt_tcq_diag_def_asm` | Trellis-coded quantization (TCQ) 8-state decision step plus fused default-region diagonal loop inlining `quant_candidates` + rate lookup + `decide_four_core` in registers without stack spills |
 | `tx_cache_crc32.S` | `av2_tx_cache_hash_crc32` | Dual-chain `CRC32CX` transform cache hashing |
 
 ### NEON DotProd kernels (`Source/Lib/ASM_NEON_DOTPROD/`)
@@ -198,7 +205,7 @@ and verified by `SvtAv2UnitTests` and full-stream `cmp` checks on RK3588.
 | `convolve2d_dotprod.S` | `svt_convolve_2d_sr_{6,8}tap_dotprod_asm`, `svt_jnt_convolve_2d_{6,8}tap_dotprod_asm` | Fused 6-tap and zero-rotation 8-tap × 8-tap 2D DotProd interpolation (store/avg/dist-wtd compound modes) eliminating intermediate buffer round-trips |
 | `dr_idif_dotprod.S` | `av2_dr_prediction_z{1,2,3}_idif_neon_dotprod` | Directional intra prediction with IDIF using `sdot` and zero over-read |
 | `search_dotprod.S` | `svt_ext_all_sad_calculation_8x8_16x16_neon_dotprod`, `svt_sad_loop_kernel_neon_dotprod` | 8-candidate horizontal full-pel motion search (`uabd` / `udot`) |
-| `interp_dotprod.S` | `svt_convolve8_horiz_dotprod_asm`, `svt_convolve6_vert_asm` | Subpixel horizontal (`sdot`) and 6-tap vertical interpolation |
+| `interp_dotprod.S` (+ `aom_convolve8_neon_dotprod.c`) | `svt_convolve{4,8}_horiz_dotprod_asm`, `svt_convolve{4,6,8}_vert_asm` | Full 4/6/8-tap horizontal (`sdot`, `w==4` & `w>=8`) and vertical (16-wide `ld1` 4/6-tap + direct `mul`/`mla` 8-tap + paired-row `w==4`) subpixel interpolation |
 | `warp_dotprod.S` | `svt_warp_horiz_8x15_dotprod` | Affine warped motion horizontal filter |
 
 ## RK3588 board measurements
@@ -301,6 +308,40 @@ sequences exceed 30 fps already at `M11`** (`31.13 / 30.06 fps`), and `M12`
 reaches **`36.86 / 35.40 fps`**. Clang 18 Full-LTO (`-flto`) also beat ThinLTO
 (`-flto=thin`) by +3.2% at M12 (`34.82` vs `33.72 fps`).
 
+### Clean idle RK3588 benchmark (Clang 18 PGO+Full-LTO + Module 7 ASM/fast-path)
+
+Earlier live-board tables above were measured while background RTSP playback
+(`ffplay`) and `gb28181-rk3588` occupied ~4.3 CPU cores. With background
+services stopped on an idle RK3588 (`55–56 °C`, no throttling, 1280×720,
+100 frames, CRF 140, interleaved A/B), comparing Clang 18.1.3 PGO+Full-LTO
+before (`v1`) and after (`v2`) adding `interp_dotprod.S` (4/6/8-tap H/V),
+`gdf_neon.S` (2-row fused inference), `trellis_decide.S` (`svt_tcq_diag_def_asm`),
+and the 8-bit inter-prediction fast paths (16/16 `cmp`-identical bitstreams,
+16/16 `avmdec v1.0.0` 0 errors):
+
+| Clip & Preset | Native GCC 9.4 PGO+LTO (idle) | Clang 18 PGO `v1` (idle) | **Clang 18 PGO `v2` (idle)** | `v2` vs `v1` | `v2` vs GCC 9.4 PGO |
+|---|---:|---:|---:|---:|---:|
+| `motion` **M5** | 6.712 fps | 7.132 fps | **7.121 fps** | −0.15% | +6.1% |
+| `motion` **M6** | — | 8.384 fps | **8.473 fps** | +1.06% | — |
+| `motion` **M7** | — | 11.674 fps | **11.872 fps** | +1.70% | — |
+| `motion` **M8** | 16.151 fps | 17.041 fps | **17.139 fps** | +0.58% | +6.1% |
+| `motion` **M9** | — | 22.928 fps | **22.741 fps** | −0.82% | — |
+| `motion` **M10** | 26.054 fps | 26.879 fps | **27.272 fps** | +1.46% | +4.7% |
+| `motion` **M11** | 31.383 fps | 32.253 fps | **32.312 fps** | +0.18% | +3.0% |
+| `motion` **M12** | 35.776 fps | 38.381 fps | **38.653 fps** | +0.71% | +8.0% |
+| `detail` **M5** | 4.945 fps | 5.149 fps | **5.189 fps** | +0.78% | +4.9% |
+| `detail` **M6** | — | 5.926 fps | **6.034 fps** | +1.82% | — |
+| `detail` **M7** | — | 11.273 fps | **11.518 fps** | +2.17% | — |
+| `detail` **M8** | 14.329 fps | 15.064 fps | **15.142 fps** | +0.52% | +5.7% |
+| `detail` **M9** | — | 21.795 fps | **22.014 fps** | +1.00% | — |
+| `detail` **M10** | 25.130 fps | 26.396 fps | **26.767 fps** | +1.41% | +6.5% |
+| `detail` **M11** | 29.937 fps | 31.316 fps | **31.780 fps** | +1.48% | +6.2% |
+| `detail` **M12** | 35.477 fps | 37.130 fps | **37.698 fps** | +1.53% | +6.3% |
+
+On an idle RK3588, Clang 18 PGO+Full-LTO `v2` achieves **`32.31 / 31.78 fps` at
+`M11`** and **`38.65 / 37.70 fps` at `M12`** (`motion` / `detail`), beating
+native GCC 9.4 PGO+LTO by **+3.0% to +8.0%** while remaining 100% byte-exact.
+
 ## Unit test verification
 
 Build `SvtAv2UnitTests` with `-DBUILD_TESTING=ON` on RK3588 and run both the
@@ -315,7 +356,7 @@ cmake --build build_test --parallel 4 --target SvtAv2UnitTests
 ```
 
 All suites pass 100% bit-exact against scalar C references on RK3588, including:
-- `Rk3588AsmNeonTest` (7/7): `inv_txfm_lbd_neon` and `inv_txfm_neon` (all 25 `TX_SIZE`s × 16 `PRIMARY_TX_TYPE`s × DDT + 10-bit/lossless fallbacks), `av2_{fwd,inv}_cross_chroma_tx_block_neon`, `av2_highbd_quantize_fp_neon`, `avm_highbd_quantize_b_neon`, `avm_highbd_8_mse16x16_neon`, `gdf_rdo_error_unit_neon`.
+- `Rk3588AsmNeonTest` (8/8): `inv_txfm_lbd_neon` and `inv_txfm_neon` (all 25 `TX_SIZE`s × 16 `PRIMARY_TX_TYPE`s × DDT + 10-bit/lossless fallbacks), `av2_{fwd,inv}_cross_chroma_tx_block_neon`, `av2_highbd_quantize_fp_neon`, `avm_highbd_quantize_b_neon`, `avm_highbd_8_mse16x16_neon`, `gdf_rdo_error_unit_neon`, `AomConvolve8DotprodMatchesScalar` (all 4 AV2 filters × widths 4..64 × heights 4..32).
 - `AvmRestorationNeonTest` (5/5): `gdf_inference_unit_neon`, `av2_convolve_symmetric{,_dual}_highbd_neon`, `av2_wienerns_stats_batch_neon`, `av2_wienerns_gather_features_1x16_neon`.
 - `NEON/AvmFwdTxfm2dTest` & `NEON_RDM/AvmFwdTxfm2dTest` (8/8): full forward transform match & lossless verification covering `svt_fwd_txfm_dct2_size32_{col,row}_asm`.
 - `NEON/CDEFBlockTest` (192/192): full CDEF block filter verification covering `svt_cdef_filter_{8xh,4xh}_{pri_sec,pri}_asm`.

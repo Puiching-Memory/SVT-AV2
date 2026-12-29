@@ -22,6 +22,7 @@
 #include "av2/common/av2_txfm.h"
 #include "av2/common/blockd.h"
 #include "av2/common/common_data.h"
+#include "av2/common/filter.h"
 #include "av2/common/gdf_block.h"
 #include "av2/common/scan.h"
 #include "common_dsp_rtcd.h"
@@ -403,6 +404,65 @@ TEST(Rk3588AsmNeonTest, GdfRdoErrorUnitMatchesScalar) {
         }
     }
 }
+
+#if HAVE_NEON_DOTPROD
+TEST(Rk3588AsmNeonTest, AomConvolve8DotprodMatchesScalar) {
+    std::mt19937 rng(358807);
+    constexpr int kSrcStride = 112;
+    constexpr int kDstStride = 96;
+    constexpr int kPad       = 16;
+    std::vector<uint8_t> src((64 + 2 * kPad) * kSrcStride);
+    std::vector<uint8_t> dst_ref(64 * kDstStride);
+    std::vector<uint8_t> dst_tst(64 * kDstStride);
+    const uint8_t* const src_origin = src.data() + kPad * kSrcStride + kPad;
+
+    const InterpFilter filters[] = {EIGHTTAP_REGULAR, EIGHTTAP_SMOOTH, MULTITAP_SHARP, BILINEAR};
+    for (int trial = 0; trial < 3; ++trial) {
+        for (auto& px : src) {
+            if (trial == 0)
+                px = static_cast<uint8_t>(rng() & 0xff);
+            else if (trial == 1)
+                px = (rng() & 1) ? 255 : 0;
+            else
+                px = static_cast<uint8_t>((rng() % 5) * 63);
+        }
+        for (InterpFilter flt : filters) {
+            for (int w : {4, 8, 16, 24, 32, 64}) {
+                const InterpFilterParams* fp = av2_get_interp_filter_params_with_block_size(flt, w);
+                for (int subpel : {1, 4, 8, 11, 15}) {
+                    const int16_t* k = av2_get_interp_filter_subpel_kernel(fp, subpel);
+                    for (int h : {4, 7, 8, 11, 16, 32}) {
+                        std::fill(dst_ref.begin(), dst_ref.end(), 0x5a);
+                        std::fill(dst_tst.begin(), dst_tst.end(), 0x5a);
+                        svt_aom_convolve8_horiz_c(src_origin, kSrcStride, dst_ref.data(), kDstStride, k, 16, nullptr, -1, w, h);
+                        svt_aom_convolve8_horiz_neon_dotprod(
+                            src_origin, kSrcStride, dst_tst.data(), kDstStride, k, 16, nullptr, -1, w, h);
+                        // Upstream 2-tap horiz writes 4-row tiles; check all h valid rows (and full buffer for 4/6/8-tap).
+                        if (flt == BILINEAR) {
+                            for (int r = 0; r < h; ++r) {
+                                ASSERT_EQ(0, std::memcmp(dst_ref.data() + r * kDstStride, dst_tst.data() + r * kDstStride, w))
+                                    << "horiz 2tap trial=" << trial << " sub=" << subpel << " w=" << w << " h=" << h << " r=" << r;
+                            }
+                        } else {
+                            ASSERT_EQ(dst_ref, dst_tst)
+                                << "horiz trial=" << trial << " flt=" << flt << " sub=" << subpel << " w=" << w << " h=" << h;
+                        }
+                    }
+                    for (int h : {4, 8, 16, 32}) {
+                        std::fill(dst_ref.begin(), dst_ref.end(), 0xa5);
+                        std::fill(dst_tst.begin(), dst_tst.end(), 0xa5);
+                        svt_aom_convolve8_vert_c(src_origin, kSrcStride, dst_ref.data(), kDstStride, nullptr, -1, k, 16, w, h);
+                        svt_aom_convolve8_vert_neon_dotprod(
+                            src_origin, kSrcStride, dst_tst.data(), kDstStride, nullptr, -1, k, 16, w, h);
+                        ASSERT_EQ(dst_ref, dst_tst)
+                            << "vert trial=" << trial << " flt=" << flt << " sub=" << subpel << " w=" << w << " h=" << h;
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
 
 } // namespace
 #endif // HAVE_NEON

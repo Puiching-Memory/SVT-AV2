@@ -12,6 +12,9 @@
 /* clang-format off */
 
 #include <stdint.h>
+#if HAVE_NEON
+#include <arm_neon.h>
+#endif
 
 #include "avm_compat/avm_ports/mem.h"
 #include "avm_compat/avm_dsp/variance.h"
@@ -760,13 +763,30 @@ void avm_upsampled_pred_c(MACROBLOCKD* xd, const struct AV2Common* const cm, int
         svt_aom_convolve8_vert(ref, ref_stride, comp_pred, width, NULL, -1, kernel, 16, width, height);
     } else {
         DECLARE_ALIGNED(16, uint8_t, temp[((MAX_SB_SIZE + 16) + 16) * MAX_SB_SIZE]);
-        const int16_t* const kernel_x            = av2_get_interp_filter_subpel_kernel(filter, subpel_x_q3 << 1);
-        const int16_t* const kernel_y            = av2_get_interp_filter_subpel_kernel(filter, subpel_y_q3 << 1);
-        const int            intermediate_height = (((height - 1) * 8 + subpel_y_q3) >> 3) + filter->taps;
+        const int16_t* const kernel_x = av2_get_interp_filter_subpel_kernel(filter, subpel_x_q3 << 1);
+        const int16_t* const kernel_y = av2_get_interp_filter_subpel_kernel(filter, subpel_y_q3 << 1);
+        const int            full_pre = (filter->taps >> 1) - 1;
+#if HAVE_NEON
+        // NEON/DotProd vertical kernels only read rows within the active taps.
+        int vert_taps = 2;
+        if (kernel_y[0] | kernel_y[7]) {
+            vert_taps = 8;
+        } else if (kernel_y[1] | kernel_y[6]) {
+            vert_taps = 6;
+        } else if (kernel_y[2] | kernel_y[5]) {
+            vert_taps = 4;
+        }
+        const int vert_pre = (vert_taps >> 1) - 1;
+#else
+        const int vert_taps = filter->taps;
+        const int vert_pre  = full_pre;
+#endif
+        const int intermediate_height = (((height - 1) * 8 + subpel_y_q3) >> 3) + vert_taps;
         assert(intermediate_height <= (MAX_SB_SIZE * 2 + 16) + 16);
-        svt_aom_convolve8_horiz(ref - ref_stride * ((filter->taps >> 1) - 1),
+        uint8_t* const temp_start_horiz = temp + (full_pre - vert_pre) * MAX_SB_SIZE;
+        svt_aom_convolve8_horiz(ref - ref_stride * vert_pre,
                                 ref_stride,
-                                (temp),
+                                temp_start_horiz,
                                 MAX_SB_SIZE,
                                 kernel_x,
                                 16,
@@ -774,7 +794,7 @@ void avm_upsampled_pred_c(MACROBLOCKD* xd, const struct AV2Common* const cm, int
                                 -1,
                                 width,
                                 intermediate_height);
-        svt_aom_convolve8_vert((temp + MAX_SB_SIZE * ((filter->taps >> 1) - 1)),
+        svt_aom_convolve8_vert(temp + MAX_SB_SIZE * full_pre,
                                MAX_SB_SIZE,
                                comp_pred,
                                width,
@@ -808,6 +828,21 @@ void avm_comp_avg_upsampled_pred_c(MACROBLOCKD* xd, const struct AV2Common* cons
                        bd,
                        subpel_search,
                        is_scaled_ref);
+#if HAVE_NEON
+    const int n = width * height;
+    int       k = 0;
+    for (; k + 16 <= n; k += 16) {
+        vst1q_u8(comp_pred + k, vrhaddq_u8(vld1q_u8(pred + k), vld1q_u8(comp_pred + k)));
+    }
+    for (; k + 8 <= n; k += 8) {
+        vst1_u8(comp_pred + k, vrhadd_u8(vld1_u8(pred + k), vld1_u8(comp_pred + k)));
+    }
+    for (; k < n; ++k) {
+        comp_pred[k] = ROUND_POWER_OF_TWO(pred[k] + comp_pred[k], 1);
+    }
+    (void)i;
+    (void)j;
+#else
     for (i = 0; i < height; ++i) {
         for (j = 0; j < width; ++j) {
             comp_pred[j] = ROUND_POWER_OF_TWO(pred[j] + comp_pred[j], 1);
@@ -815,6 +850,7 @@ void avm_comp_avg_upsampled_pred_c(MACROBLOCKD* xd, const struct AV2Common* cons
         comp_pred += width;
         pred += width;
     }
+#endif
 }
 //
 // void avm_highbd_dist_wtd_comp_avg_pred_c(

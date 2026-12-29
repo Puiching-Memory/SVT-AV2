@@ -985,6 +985,28 @@ static AVM_INLINE void tip_build_inter_predictors_8x8_and_bigger(
   }
 }
 
+static NOINLINE void tip_build_inter_predictors_8x8_lbd_with_bufs(
+    const AV2_COMMON *cm, MACROBLOCKD *xd, int plane, BLOCK_SIZE unit_bsize,
+    const MV mv[2], int mi_x, int mi_y, CONV_BUF_TYPE *tmp_conv_dst,
+    CalcSubpelParamsLbdFunc calc_subpel_params_func, uint8_t *dst,
+    int dst_stride, ReferenceArea ref_area[2], MB_MODE_INFO *tip_mbmi,
+    const struct buf_2d_lbd pre_lbd[2]) {
+  uint8_t dst0_16_refinemv[2 *
+                           (REFINEMV_SUBBLOCK_WIDTH +
+                            2 * (SUBBLK_REF_EXT_LINES + SMVR_SEARCH_EXT_LINES)) *
+                           (REFINEMV_SUBBLOCK_HEIGHT +
+                            2 * (SUBBLK_REF_EXT_LINES + SMVR_SEARCH_EXT_LINES))];
+  uint8_t dst1_16_refinemv[2 *
+                           (REFINEMV_SUBBLOCK_WIDTH +
+                            2 * (SUBBLK_REF_EXT_LINES + SMVR_SEARCH_EXT_LINES)) *
+                           (REFINEMV_SUBBLOCK_HEIGHT +
+                            2 * (SUBBLK_REF_EXT_LINES + SMVR_SEARCH_EXT_LINES))];
+  tip_build_inter_predictors_8x8_lbd(
+      cm, xd, plane, unit_bsize, mv, mi_x, mi_y, tmp_conv_dst,
+      calc_subpel_params_func, dst, dst_stride, dst0_16_refinemv,
+      dst1_16_refinemv, ref_area, tip_mbmi, pre_lbd);
+}
+
 // The 8-bit twin of the function above: into the 8-bit view of the TIP frame, from the 8-bit views of
 // the two references (pre_lbd)
 static AVM_INLINE void tip_build_inter_predictors_8x8_and_bigger_lbd(
@@ -1017,19 +1039,6 @@ static AVM_INLINE void tip_build_inter_predictors_8x8_and_bigger_lbd(
   const int tip_wtd_index = cm->tip_global_wtd_index;
   const int8_t tip_weight = tip_weighting_factors[tip_wtd_index];
   const int is_compound = tip_weight != TIP_SINGLE_WTD;
-
-  uint8_t
-      dst0_16_refinemv[2 *
-                       (REFINEMV_SUBBLOCK_WIDTH +
-                        2 * (SUBBLK_REF_EXT_LINES + SMVR_SEARCH_EXT_LINES)) *
-                       (REFINEMV_SUBBLOCK_HEIGHT +
-                        2 * (SUBBLK_REF_EXT_LINES + SMVR_SEARCH_EXT_LINES))];
-  uint8_t
-      dst1_16_refinemv[2 *
-                       (REFINEMV_SUBBLOCK_WIDTH +
-                        2 * (SUBBLK_REF_EXT_LINES + SMVR_SEARCH_EXT_LINES)) *
-                       (REFINEMV_SUBBLOCK_HEIGHT +
-                        2 * (SUBBLK_REF_EXT_LINES + SMVR_SEARCH_EXT_LINES))];
 
   const int apply_refinemv =
       (cm->seq_params.enable_refinemv && cm->seq_params.enable_tip_refinemv &&
@@ -1088,10 +1097,10 @@ static AVM_INLINE void tip_build_inter_predictors_8x8_and_bigger_lbd(
       dst_buf->buf8 = dst;
       return;
     }
-    tip_build_inter_predictors_8x8_lbd(
+    tip_build_inter_predictors_8x8_lbd_with_bufs(
         cm, xd, plane, unit_bsize, mv, mi_x, mi_y, tmp_conv_dst,
-        calc_subpel_params_func, dst, dst_stride, dst0_16_refinemv,
-        dst1_16_refinemv, ref_area, &tip_mbmi[1], pre_lbd);
+        calc_subpel_params_func, dst, dst_stride, ref_area, &tip_mbmi[1],
+        pre_lbd);
     return;
   }
 
@@ -1102,12 +1111,47 @@ static AVM_INLINE void tip_build_inter_predictors_8x8_and_bigger_lbd(
     xd->mv_refined[1].as_mv = convert_mv_to_1_16th_pel(&mv[1]);
   }
 
-  BacpBlockData bacp_block_data[2 * N_OF_OFFSETS];
   const struct scale_factors *const sf0 = cm->tip_ref.ref_scale_factor[0];
   const struct scale_factors *const sf1 = cm->tip_ref.ref_scale_factor[1];
   uint8_t use_bacp = is_compound && tip_weight == TIP_EQUAL_WTD &&
                      cm->features.enable_imp_msk_bld && !av2_is_scaled(sf0) &&
                      !av2_is_scaled(sf1);
+
+  if (!do_ref_area_pad && !use_bacp && xd != NULL &&
+      calc_subpel_params_func == av2_enc_calc_subpel_params_lbd &&
+      !av2_is_scaled(sf0) && (!is_compound || !av2_is_scaled(sf1))) {
+    const InterpFilterParams *interp_filters[2] = {
+      av2_get_interp_filter_params_with_block_size(cm->tip_interp_filter,
+                                                   comp_bw),
+      av2_get_interp_filter_params_with_block_size(cm->tip_interp_filter,
+                                                   comp_bh),
+    };
+    for (int ref = 0; ref < 1 + is_compound; ++ref) {
+      const MV mv_1_16th_pel =
+          plane ? xd->mv_refined[ref].as_mv : convert_mv_to_1_16th_pel(&mv[ref]);
+      const MV mv_q4 = clamp_mv_to_umv_border_sb(
+          xd, &mv_1_16th_pel, comp_bw, comp_bh, 1, ss_x, ss_y);
+      const int pos_x = (comp_pixel_x << SUBPEL_BITS) + mv_q4.col;
+      const int pos_y = (comp_pixel_y << SUBPEL_BITS) + mv_q4.row;
+      const uint8_t *const src = pre_lbd[ref].buf0 +
+                                 (pos_y >> SUBPEL_BITS) * pre_lbd[ref].stride +
+                                 (pos_x >> SUBPEL_BITS);
+      ConvolveParams conv_params = get_conv_params_no_round(
+          ref, plane, tmp_conv_dst, MAX_SB_SIZE, is_compound, bd);
+      if (ref == 1 && conv_params.do_average == 1 &&
+          !is_any_mv_refinement_allowed_in_tip(cm)) {
+        conv_params.fwd_offset = tip_weight;
+        conv_params.bck_offset = (1 << DIST_PRECISION_BITS) - tip_weight;
+      }
+      av2_convolve_2d_facade_lbd(src, pre_lbd[ref].stride, dst, dst_buf->stride8,
+                                 comp_bw, comp_bh, interp_filters,
+                                 mv_q4.col & SUBPEL_MASK,
+                                 mv_q4.row & SUBPEL_MASK, &conv_params);
+    }
+    return;
+  }
+
+  BacpBlockData bacp_block_data[2 * N_OF_OFFSETS];
 
   for (int ref = 0; ref < 1 + is_compound; ++ref) {
     const struct scale_factors *const sf = cm->tip_ref.ref_scale_factor[ref];

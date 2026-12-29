@@ -18,6 +18,7 @@
 // positions per vector.
 #include <arm_neon.h>
 #include <assert.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -564,6 +565,42 @@ static AVM_FORCE_INLINE void rates_lf(const LV_MAP_COEFF_COST* txb_costs, const 
 }
 
 #if defined(SVT_AV2_TCQ_ASM)
+typedef struct TcqDiagDefParams {
+    const tran_low_t* tcoeff;            // +0
+    const uint16_t*   block_eob_rate;    // +8
+    const uint16_t*   base_eob_cost_tbl; // +16
+    const uint16_t*   base_cost_low_tbl; // +24
+    const uint16_t*   mid_cost_tbl;      // +32
+    const uint8_t*    ctx_col;           // +40
+    uint8_t*          lev_new_col;       // +48
+    int8_t*           prev_st_col;       // +56
+    tcq_node_t*       trellis_pos;       // +64
+    const uint8_t*    golomb_hr_len;     // +72
+    const int8_t*     golomb_shuf;       // +80
+    int32_t           blk_pos;           // +88
+    int32_t           blk_pos_inc;       // +92
+    int32_t           scan_hi;           // +96
+    int32_t           scan_lo;           // +100
+    int32_t           eob_thr1;          // +104
+    int32_t           eob_thr2;          // +108
+    int32_t           quant1;            // +112
+    int32_t           dqv;               // +116
+    int32_t           q_shift;           // +120
+    int32_t           log_scale;         // +124
+    int32_t           try_eob;           // +128
+    uint32_t          rdmult;            // +132
+    uint32_t          clamp_level;       // +136
+} TcqDiagDefParams;
+
+_Static_assert(offsetof(TcqDiagDefParams, blk_pos) == 88, "TcqDiagDefParams.blk_pos");
+_Static_assert(offsetof(TcqDiagDefParams, rdmult) == 132, "TcqDiagDefParams.rdmult");
+_Static_assert(offsetof(TcqDiagDefParams, clamp_level) == 136, "TcqDiagDefParams.clamp_level");
+_Static_assert(sizeof(tcq_node_t) == 16 && TCQ_N_STATES == 8 && TCQ_MAX_STATES == 8 && QUANT_TABLE_BITS == 3 &&
+                   QUANT_FP_BITS == 4 && RDDIV_BITS == 7 && SIG_COEF_CONTEXTS == 20 && SIG_COEF_CONTEXTS_EOB == 4 &&
+                   LEVEL_CONTEXTS == 7 && TCQ_CTXS == 2,
+               "TCQ ASM constants must match headers");
+
+uint8x8_t svt_tcq_diag_def_asm(const TcqDiagDefParams* p, uint8x16_t zt0, uint8x16_t zt1, uint8x8_t orig);
 uint8x8_t svt_tcq_decide8(const tcq_node_t* prev, tcq_node_t* out, uint8_t* levels, int8_t* ids, const uint32x4_t* rates,
                           int try_eob, unsigned clamp_level, uint32x4_t rz0, uint32x4_t rz1, uint32x2_t re,
                           int64x2_t d01, int64x2_t d23, uint32x4_t lvl, uint32x2_t rdmult, uint8x8_t orig);
@@ -823,9 +860,43 @@ void av2_trellis_loop_diagonal_st8_neon(const struct tcq_param_t* p, int scan_hi
         scan_lo                     = scan_hi - AVMMIN(height - 1 - row, col);
         const int          diag_ctx = get_diag_ctx_neon(0, blk_pos, scan_lo, bwl);
         const int          bd       = get_base_diag_ctx(diag_ctx);
-        const uint8x16x2_t zt       = load_zero_def(txb_costs, bd);
-        uint8x8_t          orig     = vld1_u8((const uint8_t*)tcq_ctx->orig_st);
+        const uint8x16x2_t zt   = load_zero_def(txb_costs, bd);
+        uint8x8_t          orig = vld1_u8((const uint8_t*)tcq_ctx->orig_st);
 
+#if defined(SVT_AV2_TCQ_ASM)
+        if (scan_lo > 0 && iqmatrix == NULL) {
+            const int              n  = scan_hi - scan_lo + 1;
+            const TcqDiagDefParams dp = {
+                .tcoeff            = tcoeff,
+                .block_eob_rate    = block_eob_rate,
+                .base_eob_cost_tbl = &txb_costs->base_eob_cost_tbl[0][0][0],
+                .base_cost_low_tbl = &txb_costs->base_cost_low_tbl[0][bd][0][0],
+                .mid_cost_tbl      = &txb_costs->mid_cost_tbl[0][0][0][0],
+                .ctx_col           = tcq_ctx->ctx[col],
+                .lev_new_col       = tcq_ctx->lev_new[col],
+                .prev_st_col       = tcq_ctx->prev_st[col],
+                .trellis_pos       = &trellis[scan_hi << TCQ_N_STATES_LOG],
+                .golomb_hr_len     = kGolombHrLength,
+                .golomb_shuf       = kGolombShuf,
+                .blk_pos           = blk_pos,
+                .blk_pos_inc       = blk_pos_inc,
+                .scan_hi           = scan_hi,
+                .scan_lo           = scan_lo,
+                .eob_thr1          = (height << bwl) >> 3,
+                .eob_thr2          = (height << bwl) >> 2,
+                .quant1            = quant[1],
+                .dqv               = dequant[1],
+                .q_shift           = 16 - log_scale + QUANT_FP_BITS,
+                .log_scale         = log_scale,
+                .try_eob           = try_eob,
+                .rdmult            = (uint32_t)rdmult,
+                .clamp_level       = MAX_VAL_BR_CTX,
+            };
+            orig = svt_tcq_diag_def_asm(&dp, zt.val[0], zt.val[1], orig);
+            row += n;
+            col -= n;
+        } else
+#endif
         for (int scan_pos = scan_hi; scan_pos >= scan_lo; --scan_pos) {
             tcq_node_t*      decision = &trellis[scan_pos << TCQ_N_STATES_LOG];
             const tran_low_t tqc      = tcoeff[blk_pos];

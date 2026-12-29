@@ -5,9 +5,41 @@
  */
 
 #include <arm_neon.h>
+#include <stddef.h>
 
 #include "av2/common/gdf_block.h"
 #include "common_dsp_rtcd.h"
+
+typedef struct GdfInferParams {
+    const uint16_t*  rec;          // +0
+    int64_t          rec_stride_b; // +8
+    uint16_t* const* lap;          // +16
+    int64_t          lap_stride_b; // +24
+    const uint32_t*  cls;          // +32
+    int64_t          cls_stride_b; // +40
+    int16_t*         err;          // +48
+    int64_t          err_stride_b; // +56
+    const int16_t*   alpha;        // +64
+    const int16_t*   weight;       // +72
+    const int32_t*   bias;         // +80
+    const int8_t*    lut;          // +88
+    const int64_t*   offsets_b;    // +96
+    int32_t          height_2x;    // +104
+    int32_t          width_b;      // +108
+    int32_t          bins;         // +112
+    int32_t          pxl_shift;    // +116
+} GdfInferParams;
+
+_Static_assert(offsetof(GdfInferParams, rec) == 0, "GdfInferParams.rec");
+_Static_assert(offsetof(GdfInferParams, offsets_b) == 96, "GdfInferParams.offsets_b");
+_Static_assert(offsetof(GdfInferParams, height_2x) == 104, "GdfInferParams.height_2x");
+_Static_assert(offsetof(GdfInferParams, pxl_shift) == 116, "GdfInferParams.pxl_shift");
+_Static_assert(GDF_NET_INP_REC_NUM == 18 && GDF_NET_INP_GRD_NUM == 4 && GDF_OPTS_INP_TOT == 22 &&
+                   GDF_NET_LUT_IDX_NUM == 3 && GDF_TRAIN_CLS_NUM == 4 && GDF_TEST_INP_PREC == 10 &&
+                   GDF_TRAIN_INP_PREC == 0 && GDF_TRAIN_PAR_SCALE_LOG2 == 5 && GDF_TRAIN_GRD_SHIFT == 4,
+               "GDF ASM constants must match gdf_block.h");
+
+extern void svt_gdf_inference_unit_2row_asm(const GdfInferParams* cfg);
 
 // Expand four per-class coefficients to eight pixels. Each adjacent pair
 // shares a class. Only the first eight bytes of the table are addressed.
@@ -70,12 +102,45 @@ void gdf_inference_unit_neon(int i_min, int i_max, int j_min, int j_max, int qp_
     const int16x8_t shift      = vdupq_n_s16(pxl_shift);
     const int16x8_t grad_shift = vdupq_n_s16(pxl_shift - GDF_TRAIN_GRD_SHIFT);
     const int       limit      = 1 << (GDF_TEST_INP_PREC - 1);
-    int             offsets[GDF_NET_INP_REC_NUM];
+    const int height = i_max - i_min;
+    if (height <= 0 || width <= 0) {
+        return;
+    }
+    int     offsets[GDF_NET_INP_REC_NUM];
+    int64_t offsets_b[GDF_NET_INP_REC_NUM];
     for (int k = 0; k < GDF_NET_INP_REC_NUM; ++k) {
         // The backward tap is the reflection of the forward tap.
-        offsets[k] = rec_stride * gdf_guided_sample_coordinates_fwd[k][0] + gdf_guided_sample_coordinates_fwd[k][1];
+        offsets[k]   = rec_stride * gdf_guided_sample_coordinates_fwd[k][0] + gdf_guided_sample_coordinates_fwd[k][1];
+        offsets_b[k] = (int64_t)offsets[k] * (int64_t)sizeof(uint16_t);
     }
-    for (int i = 0; i < i_max - i_min; ++i) {
+    int       i  = 0;
+    const int h2 = height & ~1;
+    if (h2 > 0) {
+        const GdfInferParams cfg = {
+            .rec          = rec,
+            .rec_stride_b = (int64_t)rec_stride * (int64_t)sizeof(uint16_t),
+            .lap          = lap,
+            .lap_stride_b = (int64_t)lap_stride * (int64_t)sizeof(uint16_t),
+            .cls          = cls,
+            .cls_stride_b = (int64_t)cls_stride * (int64_t)sizeof(uint32_t),
+            .err          = err,
+            .err_stride_b = (int64_t)err_stride * (int64_t)sizeof(int16_t),
+            .alpha        = alpha,
+            .weight       = weight,
+            .bias         = bias,
+            .lut          = lut,
+            .offsets_b    = offsets_b,
+            .height_2x    = h2,
+            .width_b      = width * (int32_t)sizeof(uint16_t),
+            .bins         = bins,
+            .pxl_shift    = pxl_shift,
+        };
+        svt_gdf_inference_unit_2row_asm(&cfg);
+        i = h2;
+        rec += (ptrdiff_t)h2 * rec_stride;
+        err += (ptrdiff_t)h2 * err_stride;
+    }
+    for (; i < height; ++i) {
         for (int j = 0; j < width; j += 8) {
             const uint32x4_t classes = vld1q_u32(cls + (i >> 1) * cls_stride + (j >> 1));
             // Generate byte offsets for the repeated 16-bit coefficients
