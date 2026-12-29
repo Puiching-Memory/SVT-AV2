@@ -1836,20 +1836,9 @@ SvtErrorType svt_aom_picture_analysis_kernel_iter(void* context) {
                 pa_ref_obj_->avg_luma = pcs->avg_luma;
             }
 
-            // If running multi-threaded mode, perform SC detection in svt_aom_picture_analysis_kernel, else in svt_aom_picture_decision_kernel
-            if (scs->static_config.level_of_parallelism != 1) {
-                switch (scs->static_config.screen_content_mode) {
-                case 0:
-                    pcs->sc_class1 = pcs->sc_class2 = 0;
-                    break;
-                case 1:
-                    pcs->sc_class1 = pcs->sc_class2 = 1;
-                    break;
-                case 2:
-                    svt_aom_is_screen_content_antialiasing_aware(pcs);
-                    break;
-                }
-            }
+            // Screen content detection is only kept on I-slices (all non-I-slices inherit
+            // the last I-slice classification in perform_sc_detection), so defer it to
+            // picture decision where slice_type is known instead of running it on every frame.
         }
 
         PictureAnalysisResults* out_results = (PictureAnalysisResults*)out_results_wrapper->object_ptr;

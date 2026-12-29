@@ -362,6 +362,7 @@ typedef struct PictureControlSet {
     // path must not consume the per-block state (palette buffers, avg-QP accumulation, partition trees) until then
     bool                            pri_ref_cand_pass;
     struct MdRateEstimationContext* md_rate_est_ctx;
+    uint64_t                        rate_est_gen;
     int8_t                          ref_frame_side[SV1_REF_FRAMES];
 
     // The TMVP fields are allocated in the pcs instead of directly in the AV2_COMMON
@@ -923,7 +924,6 @@ typedef struct PictureParentControlSet {
     uint32_t* me_16x16_distortion;
     uint32_t* me_8x8_distortion;
     uint16_t  me_processed_b64_count;
-    struct SvtGpuFrame* gpu_me_frame;
     Handle    me_processed_b64_mutex;
     double    ts_duration;
     double    r0;

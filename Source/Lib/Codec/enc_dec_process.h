@@ -77,6 +77,8 @@ typedef struct EncDecContext {
     uint16_t tile_group_index;
     uint16_t tile_index;
     uint32_t coded_sb_count;
+    uint64_t last_rate_est_se_gen;
+    uint64_t last_rate_est_coef_gen;
 } EncDecContext;
 
 /**************************************

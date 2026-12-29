@@ -232,9 +232,10 @@ SvtErrorType svt_av2_publish_reconstruction(PictureControlSet* pcs, Fifo* pictur
                                                                  picture_demux_results_wrapper_ptr->object_ptr;
             picture_demux_results_rtr->ref_pic_wrapper     = ppcs->ref_pic_wrapper;
             picture_demux_results_rtr->scs                 = pcs->scs;
-            picture_demux_results_rtr->picture_number      = pcs->picture_number;
-            picture_demux_results_rtr->view_id             = ppcs->view_id;
-            picture_demux_results_rtr->picture_type        = SVT_PIC_REFERENCE;
+            picture_demux_results_rtr->picture_number        = pcs->picture_number;
+            picture_demux_results_rtr->view_id               = ppcs->view_id;
+            picture_demux_results_rtr->picture_type          = SVT_PIC_REFERENCE;
+            picture_demux_results_rtr->frame_context_updated = (ppcs->av2_cm->seq_params.enable_tip != 0);
 
             // Post Reference Picture
             const SvtErrorType status = svt_post_full_object(picture_demux_results_wrapper_ptr);
@@ -324,7 +325,7 @@ SvtErrorType svt_aom_rest_kernel_iter(void* context) {
         // flag rather than nesting GDF inside LR's enable_restoration (GDF must still run when
         // LR is disabled but enable_gdf is on).
         bool run_lr  = ppcs->enable_restoration;
-        bool run_gdf = ppcs->av2_cm->seq_params.enable_gdf && !pcs->tip_first_skip;
+        bool run_gdf = ppcs->av2_cm->seq_params.enable_gdf && ppcs->gdf_ctrls.enabled && !pcs->tip_first_skip;
         if (run_lr || run_gdf) {
             // Whole-frame loop-restoration: the search fills av2_cm->rst_info, then the apply consumes it.
             svt_aom_lr_build_shadows(scs, pcs);

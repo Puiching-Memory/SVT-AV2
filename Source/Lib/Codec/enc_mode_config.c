@@ -225,9 +225,8 @@ static void set_hme_search_params(PictureParentControlSet* pcs, MeContext* me_ct
  ************************************************/
 static void set_me_search_params(SequenceControlSet* scs, PictureParentControlSet* pcs, MeContext* me_ctx,
                                  ResolutionRange input_resolution) {
-    // Reuse only the search windows of the faster modes. Keep the M5
-    // candidate buffers and frame structure, with a wider window on anchors.
-    const EncMode enc_mode = scs->static_config.rk3588_fast
+    // Use tighter search windows on M5+, keeping a wider window on base anchors.
+    const EncMode enc_mode = (!scs->static_config.rtc && pcs->enc_mode == ENC_M5)
         ? (pcs->temporal_layer_index == 0 ? ENC_M6 : ENC_M7)
         : pcs->enc_mode;
     const bool rtc_tune = scs->static_config.rtc;
@@ -1275,6 +1274,12 @@ static void svt_aom_set_gdf_ctrls(PictureParentControlSet* ppcs, uint8_t gdf_lev
     case 2:
         ctrls->enabled        = 1;
         ctrls->prune_qp_cands = 2;
+        // Skip GDF on top 3 temporal layers (matching WienerNS level 7 and CCSO level 5)
+        // so anchor/reference frames get GDF while disposable/high layers avoid serial LR/GDF stalls.
+        if (ppcs->hierarchical_levels && ppcs->temporal_layer_index + 3 > ppcs->hierarchical_levels) {
+            ctrls->enabled        = 0;
+            ctrls->prune_qp_cands = 0;
+        }
         break;
     default:
         assert(0);
@@ -6779,7 +6784,7 @@ void svt_aom_sig_deriv_enc_dec_default(PictureControlSet* pcs, ModeDecisionConte
 
     PdPass pd_pass = ctx->pd_pass;
 
-    const bool fast_inter = pcs->scs->static_config.rk3588_fast && pcs->slice_type != I_SLICE;
+    const bool fast_inter = enc_mode >= ENC_M5 && pcs->slice_type != I_SLICE;
     const bool anchor     = ppcs->temporal_layer_index == 0;
     int part_level = fast_inter && !anchor ? 8
                                           : get_partition_level_default(enc_mode, ppcs->input_resolution, is_not_last_layer);
@@ -7452,10 +7457,10 @@ void svt_aom_sig_deriv_mode_decision_config_default(SequenceControlSet* scs, Pic
 
     FrameHeader* frm_hdr = &ppcs->frm_hdr;
 
-    // Set Warped Motion level and enabled flag
+    // Set Warped Motion level and enabled flag (limit warped motion to base anchors on M5+)
     pcs->wm_level = 0;
     if (frm_hdr->frame_type == KEY_FRAME || frm_hdr->frame_type == INTRA_ONLY_FRAME || frm_hdr->error_resilient_mode ||
-        pcs->ppcs->frame_resize_enabled ||
+        pcs->ppcs->frame_resize_enabled || (enc_mode >= ENC_M5 && !is_base) ||
         (enc_mode >= ENC_M4 && ppcs->temporal_layer_index >= 3 && get_parent_warp_usage(pcs) < 60)) {
         pcs->wm_level = 0;
     } else {
@@ -7665,12 +7670,10 @@ void svt_aom_sig_deriv_mode_decision_config_default(SequenceControlSet* scs, Pic
     } else {
         pcs->md_pme_level = 0;
     }
-    if (scs->static_config.rk3588_fast && !is_islice) {
-        // Trim candidates before full RD evaluation. Avoid a second motion
-        // search on disposable frames and limit warped motion to anchors.
+    if (enc_mode >= ENC_M5 && !is_islice) {
+        // Trim candidates before full RD evaluation and avoid a second PME search on disposable frames.
         pcs->nic_level = is_base ? 9 : (is_ref ? 10 : 11);
         if (!is_base) {
-            pcs->wm_level     = 0;
             pcs->md_pme_level = is_ref ? 4 : 0;
         }
     }
@@ -7721,7 +7724,7 @@ void svt_aom_sig_deriv_mode_decision_config_default(SequenceControlSet* scs, Pic
                         pcs->pic_depth_removal_level = is_base ? 2 : 6;
                     }
                 } else {
-                    pcs->pic_depth_removal_level = 8;
+                    pcs->pic_depth_removal_level = is_not_last_layer ? 8 : 15;
                 }
             } else if (enc_mode <= ENC_M6) {
                 if (input_resolution <= INPUT_SIZE_360p_RANGE) {

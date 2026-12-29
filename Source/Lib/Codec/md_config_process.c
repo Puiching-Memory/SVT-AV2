@@ -192,6 +192,8 @@ static void init_frame_rate_tables(PictureControlSet* pcs) {
 
     // Initial Rate Estimation of the quantized coefficients
     svt_av2_fill_coeff_costs(&md_rate_est_ctx->coeff_costs, &pcs->md_frame_context, av2_num_planes(cm));
+    static uint64_t rate_est_gen_counter = 0;
+    pcs->rate_est_gen = __atomic_add_fetch(&rate_est_gen_counter, 1, __ATOMIC_RELAXED);
 }
 
 static void set_primary_ref_frame(AV2_COMMON* const cm);

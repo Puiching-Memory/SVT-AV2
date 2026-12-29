@@ -532,16 +532,6 @@ SvtErrorType svt_av2_verify_settings(SequenceControlSet* scs) {
             config->enable_mfmv);
         return_error = SVT_ErrorBadParameter;
     }
-    if (config->rk3588_fast > 1) {
-        SVT_ERROR("rk3588-fast must be 0 or 1\n");
-        return_error = SVT_ErrorBadParameter;
-    }
-    if (config->rk3588_fast &&
-        (config->enc_mode != ENC_M5 || config->pred_structure != RANDOM_ACCESS || config->pass != 0 ||
-         config->encoder_bit_depth != SVT_EIGHT_BIT || config->num_views != 1 || config->lossless)) {
-        SVT_ERROR("rk3588-fast requires single-pass M5 random access, 8-bit single-view lossy input\n");
-        return_error = SVT_ErrorBadParameter;
-    }
     if (config->fast_decode > 2) {
         SVT_ERROR(
             "Invalid fast decode flag [0 - 2, 0 for no decoder-targeted optimization], your "
@@ -1100,7 +1090,6 @@ SvtErrorType svt_av2_set_default_params(SvtAv2EncConfiguration* config_ptr) {
     config_ptr->enable_mfmv                  = DEFAULT;
     config_ptr->enable_dg                    = 1;
     config_ptr->fast_decode                  = 0;
-    config_ptr->rk3588_fast                  = 0;
     config_ptr->encoder_color_format         = SVT_YUV420;
     config_ptr->rtc                          = 0;
     // Rate control options
@@ -1271,9 +1260,6 @@ void svt_av2_print_lib_params(SequenceControlSet* scs) {
                 : config->encoder_color_format == SVT_YUV444 ? "YUV444"
                                                              : "Unknown color format");
 
-        if (config->rk3588_fast) {
-            SVT_INFO("RK3588 fast search enabled for M5 random access\n");
-        }
         SVT_INFO("SVT [config]: preset / tune / pred struct \t\t\t\t\t: %d / %s / %s\n",
                  config->enc_mode,
                  config->tune == TUNE_VQ            ? "VQ"
@@ -2451,7 +2437,6 @@ SVT_API SvtErrorType svt_av2_enc_parse_parameter(SvtAv2EncConfiguration* config_
         {"variance-boost-curve", &config_struct->variance_boost_curve},
         {"qp-scale-compress-strength", &config_struct->qp_scale_compress_strength},
         {"fast-decode", &config_struct->fast_decode},
-        {"rk3588-fast", &config_struct->rk3588_fast},
         {"luminance-qp-bias", &config_struct->luminance_qp_bias},
         {"enable-tf", &config_struct->enable_tf},
         {"tf-strength", &config_struct->tf_strength},

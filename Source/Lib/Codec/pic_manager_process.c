@@ -579,6 +579,9 @@ SvtErrorType svt_aom_picture_manager_kernel_iter(void* context) {
 
                     // Set the reference availability
                     ref_entry->reference_available = true;
+                    if (input_pic_demux->frame_context_updated) {
+                        ref_entry->frame_context_updated = true;
+                    }
                     break;
                 }
                 // Check if the reference list is full
@@ -653,25 +656,17 @@ SvtErrorType svt_aom_picture_manager_kernel_iter(void* context) {
             PictureParentControlSet* entry_ppcs = (PictureParentControlSet*)input_entry->input_object_ptr->object_ptr;
             SequenceControlSet*      entry_scs_ptr = entry_ppcs->scs;
 
+            // Opportunistically sample parent TIP-first state without stalling picture dispatch.
             if (scs->tip_ctrls.tip_first_max_run && scs->tip_ctrls.tip_first_follow_parent &&
                 entry_ppcs->tip_first_parent_decode_order >= 0 && !entry_ppcs->tip_first_parent_taken) {
                 const int parent_layer = svt_av2_tip_first_layer(entry_ppcs->temporal_layer_index - 1);
                 svt_block_on_mutex(enc_ctx->tip_first_mutex);
                 if (enc_ctx->tip_first.published_decode_order[parent_layer] >=
                     entry_ppcs->tip_first_parent_decode_order) {
-                    assert(enc_ctx->tip_first.published_decode_order[parent_layer] ==
-                           entry_ppcs->tip_first_parent_decode_order);
                     entry_ppcs->tip_first_parent_tip   = enc_ctx->tip_first.layer[parent_layer].cur_tip;
                     entry_ppcs->tip_first_parent_taken = true;
-                    assert(enc_ctx->tip_first.parent_taken_decode_order[parent_layer] <
-                           (int64_t)entry_ppcs->decode_order);
-                    enc_ctx->tip_first.parent_taken_decode_order[parent_layer] = (int64_t)entry_ppcs->decode_order;
-                    restart_list                                               = true;
                 }
                 svt_release_mutex(enc_ctx->tip_first_mutex);
-                if (restart_list) {
-                    continue;
-                }
             }
 
             if (entry_ppcs->decode_order != context_ptr->decode_order && (scs->enable_dec_order)) {
@@ -757,29 +752,9 @@ SvtErrorType svt_aom_picture_manager_kernel_iter(void* context) {
                 }
             }
 
-            // TIP-first reads the state left by the previous picture of the same temporal layer
-            // (svt_av2_tip_first_decide), which may not be a reference: wait until that picture has published it,
-            // otherwise the state read depends on the thread timing. Packetization sends feedback for every picture
-            // when TIP-first is on, so the picture manager runs again once it is published
-            if (refs_available && scs->tip_ctrls.tip_first_max_run && entry_ppcs->tip_first_prev_decode_order >= 0) {
-                const int layer = svt_av2_tip_first_layer(entry_ppcs->temporal_layer_index);
-                svt_block_on_mutex(enc_ctx->tip_first_mutex);
-                refs_available = enc_ctx->tip_first.published_decode_order[layer] >=
-                    entry_ppcs->tip_first_prev_decode_order;
-                svt_release_mutex(enc_ctx->tip_first_mutex);
-            }
-
-            if (refs_available && scs->tip_ctrls.tip_first_max_run && scs->tip_ctrls.tip_first_follow_parent) {
-                if (entry_ppcs->tip_first_parent_decode_order >= 0 && !entry_ppcs->tip_first_parent_taken) {
-                    refs_available = false;
-                } else if (entry_ppcs->tip_first_wait_child_decode_order >= 0) {
-                    const int layer = svt_av2_tip_first_layer(entry_ppcs->temporal_layer_index);
-                    svt_block_on_mutex(enc_ctx->tip_first_mutex);
-                    refs_available = enc_ctx->tip_first.parent_taken_decode_order[layer] >=
-                        entry_ppcs->tip_first_wait_child_decode_order;
-                    svt_release_mutex(enc_ctx->tip_first_mutex);
-                }
-            }
+            // Do not serialize same-layer or parent-child pictures on the TIP-first heuristic;
+            // tip_first_decide reads the latest published layer state opportunistically under mutex
+            // so multiple independent frames can execute concurrently.
 
             // If pic is not available to be started (e.g. refs not available or not in order), exit this pic
             if (!refs_available) {

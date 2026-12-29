@@ -154,7 +154,6 @@ typedef struct PictureDecisionContext {
     MultiviewDpbModel        multiview_dpb;
     PictureParentControlSet* multiview_coding_order[(1 << MAX_TEMPORAL_LAYERS) * SVT_AV2_MAX_NUM_VIEWS];
     uint32_t                 multiview_coding_order_count;
-    struct SvtGpuMe* gpu_me;
 } PictureDecisionContext;
 
 #endif // pd_process_h

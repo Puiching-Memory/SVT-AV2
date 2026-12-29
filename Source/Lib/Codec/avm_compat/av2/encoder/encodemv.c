@@ -518,52 +518,83 @@ void svt_av2_build_vq_nmv_cost_table(MvCosts* mv_costs, const nmv_context* ctx, 
     }
 
     // Precompute all possible shell cost
-    for (int shell_index = 0; shell_index <= max_shell_idx; shell_index++) {
-        shell_cost[shell_index] = 0;
+    const int check_num_mv_class = get_default_num_shell_class(precision);
+    int       num_mv_class_0, num_mv_class_1;
+    split_num_shell_class(check_num_mv_class, &num_mv_class_0, &num_mv_class_1);
+
+    // Small classes 0..2 cover shell_index 0..7.
+    const int small_limit = AVMMIN(max_shell_idx, 7);
+    for (int shell_index = 0; shell_index <= small_limit; shell_index++) {
         int       shell_cls_offset;
-        const int shell_class        = get_shell_class_with_precision(shell_index, &shell_cls_offset);
-        const int check_num_mv_class = get_default_num_shell_class(precision);
-        int       num_mv_class_0, num_mv_class_1;
-        split_num_shell_class(check_num_mv_class, &num_mv_class_0, &num_mv_class_1);
+        const int shell_class = get_shell_class_with_precision(shell_index, &shell_cls_offset);
+        assert(shell_class >= 0 && shell_class < num_mv_class);
+        int cost = 0;
         if (shell_class < num_mv_class_0) {
-            shell_cost[shell_index] += joint_shell_set_cost[0];
-            shell_cost[shell_index] += joint_shell_class_cost_0[shell_class];
+            cost += joint_shell_set_cost[0] + joint_shell_class_cost_0[shell_class];
         } else {
-            shell_cost[shell_index] += joint_shell_set_cost[1];
+            cost += joint_shell_set_cost[1];
             if (precision == MV_PRECISION_ONE_EIGHTH_PEL) {
                 const int map_shell_class = get_map_shell_class(shell_class);
-                shell_cost[shell_index] += joint_shell_class_cost_1[map_shell_class - num_mv_class_0];
+                cost += joint_shell_class_cost_1[map_shell_class - num_mv_class_0];
                 if (shell_class >= MAX_NUM_SHELL_CLASS - 2) {
-                    const int is_last_class = (shell_class == MAX_NUM_SHELL_CLASS - 1);
-                    shell_cost[shell_index] += joint_shell_last_two_classes_cost[is_last_class];
+                    cost += joint_shell_last_two_classes_cost[shell_class == MAX_NUM_SHELL_CLASS - 1];
                 }
             } else {
-                shell_cost[shell_index] += joint_shell_class_cost_1[shell_class - num_mv_class_0];
+                cost += joint_shell_class_cost_1[shell_class - num_mv_class_0];
             }
         }
-        assert(shell_class >= 0 && shell_class < num_mv_class);
-
-        // Shell offset cost
         if (shell_class < 2) {
             assert(shell_cls_offset == 0 || shell_cls_offset == 1);
-            shell_cost[shell_index] += shell_offset_low_class_cost[shell_class][shell_cls_offset];
-
-        } else if (shell_class == 2) {
-            int max_idx_bits_local = 3;
-            int coded_value        = shell_cls_offset;
-            for (int bit_idx = 0; bit_idx < max_idx_bits_local; ++bit_idx) {
-                shell_cost[shell_index] += bit_idx ? av2_cost_literal(1)
-                                                   : shell_offset_class2_cost[coded_value != bit_idx];
-
-                if (coded_value == bit_idx) {
+            cost += shell_offset_low_class_cost[shell_class][shell_cls_offset];
+        } else {
+            for (int bit_idx = 0; bit_idx < 3; ++bit_idx) {
+                cost += bit_idx ? av2_cost_literal(1) : shell_offset_class2_cost[shell_cls_offset != bit_idx];
+                if (shell_cls_offset == bit_idx) {
                     break;
                 }
             }
+        }
+        shell_cost[shell_index] = cost;
+    }
+
+    // Classes >= 3 span contiguous power-of-2 ranges [2^k, 2^(k+1)-1], where offset bits
+    // contribute additively: fill each class in O(2^k) via binary doubling (100% bit-exact).
+    for (int shell_class = 3; (1 << shell_class) <= max_shell_idx; shell_class++) {
+        assert(shell_class < num_mv_class);
+        assert(shell_class <= SHELL_INT_OFFSET_BIT);
+        const int base  = 1 << shell_class;
+        const int count = AVMMIN(base, max_shell_idx - base + 1);
+
+        int base_cost = 0;
+        if (shell_class < num_mv_class_0) {
+            base_cost += joint_shell_set_cost[0] + joint_shell_class_cost_0[shell_class];
         } else {
-            const int num_of_bits_for_this_offset = shell_class;
-            assert(num_of_bits_for_this_offset <= SHELL_INT_OFFSET_BIT);
-            for (int i = 0; i < num_of_bits_for_this_offset; ++i) {
-                shell_cost[shell_index] += shell_offset_other_class_cost[0][i][(shell_cls_offset >> i) & 1];
+            base_cost += joint_shell_set_cost[1];
+            if (precision == MV_PRECISION_ONE_EIGHTH_PEL) {
+                const int map_shell_class = get_map_shell_class(shell_class);
+                base_cost += joint_shell_class_cost_1[map_shell_class - num_mv_class_0];
+                if (shell_class >= MAX_NUM_SHELL_CLASS - 2) {
+                    base_cost += joint_shell_last_two_classes_cost[shell_class == MAX_NUM_SHELL_CLASS - 1];
+                }
+            } else {
+                base_cost += joint_shell_class_cost_1[shell_class - num_mv_class_0];
+            }
+        }
+        for (int i = 0; i < shell_class; ++i) {
+            base_cost += shell_offset_other_class_cost[0][i][0];
+        }
+
+        int* dst = shell_cost + base;
+        dst[0]   = base_cost;
+        for (int bit = 0; bit < shell_class; ++bit) {
+            const int half = 1 << bit;
+            if (half >= count) {
+                break;
+            }
+            const int len  = AVMMIN(half, count - half);
+            const int diff = shell_offset_other_class_cost[0][bit][1] - shell_offset_other_class_cost[0][bit][0];
+            for (int j = 0; j < len; ++j) {
+                dst[half + j] = dst[j] + diff;
             }
         }
     }

@@ -170,19 +170,14 @@ static const char* get_asm_level_name_str(SvtCpuFlags cpu_flags) {
 }
 
 #if defined(SVT_RK3588_AFFINITY)
-// Keep analysis, temporal filtering and the wide motion search on the
-// inherited mask. Later pipeline stages wait for the slowest dependency,
-// so prefer the four high-capacity CPUs for all workers in those stages.
-// Apply once before the caller can queue the first frame.
+// Pin serial/critical-path pipeline stages (picture manager, rate control,
+// MDC, DLF, loop restoration, entropy coding, packetization) onto the four
+// high-capacity Cortex-A76 cores so no single frame stalls on an A55 core.
+// Keep throughput-parallel stages (PA, ME, TPL, CDEF, EncDec) on the full
+// 8-core mask so all 4xA76 + 4xA55 cores stay saturated across concurrent frames.
 static void set_rk3588_affinity(EncHandle* enc, const SequenceControlSet* scs) {
-    const char* opt = getenv("SVT_AV2_RK3588");
-    if (!opt || strcmp(opt, "1") != 0) {
-        return;
-    }
-
     cpu_set_t allowed, big;
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 || CPU_COUNT(&allowed) != 8) {
-        SVT_WARN("RK3588 affinity requires all eight CPUs. Keeping the caller's affinity.\n");
         return;
     }
 
@@ -201,7 +196,6 @@ static void set_rk3588_affinity(EncHandle* enc, const SequenceControlSet* scs) {
             fclose(f);
         }
         if (capacity[cpu] == 0) {
-            SVT_WARN("RK3588 CPU capacity unavailable. Keeping the caller's affinity.\n");
             return;
         }
         peak = MAX(peak, capacity[cpu]);
@@ -213,7 +207,6 @@ static void set_rk3588_affinity(EncHandle* enc, const SequenceControlSet* scs) {
         }
     }
     if (CPU_COUNT(&big) != 4) {
-        SVT_WARN("Expected four high-capacity CPUs. Keeping the caller's affinity.\n");
         return;
     }
 
@@ -247,7 +240,7 @@ static void set_rk3588_affinity(EncHandle* enc, const SequenceControlSet* scs) {
     if (failed) {
         SVT_WARN("RK3588 affinity failed for %u worker(s).\n", failed);
     } else {
-        SVT_INFO("RK3588 scheduling enabled for post-ME workers on four high-capacity CPUs.\n");
+        SVT_INFO("RK3588 big.LITTLE scheduling enabled (serial stages on 4xA76, parallel stages on all 8 CPUs).\n");
     }
 }
 #endif
@@ -719,10 +712,10 @@ static SvtErrorType load_default_buffer_configuration_settings(SequenceControlSe
                                               scs->input_resolution >= INPUT_SIZE_1080p_RANGE ? 6 : 4,
                                               scs->picture_control_set_pool_init_count_child,
                                               max_md_proc));
-        scs->total_process_init_count += (scs->entropy_coding_process_init_count = clamp(2, 1, max_ec_proc));
-        scs->total_process_init_count += (scs->dlf_process_init_count = clamp(2, 1, max_dlf_proc));
+        scs->total_process_init_count += (scs->entropy_coding_process_init_count = clamp(4, 1, max_ec_proc));
+        scs->total_process_init_count += (scs->dlf_process_init_count = clamp(4, 1, max_dlf_proc));
         scs->total_process_init_count += (scs->cdef_process_init_count = clamp(6, 1, max_cdef_proc));
-        scs->total_process_init_count += (scs->rest_process_init_count = clamp(2, 1, max_rest_proc));
+        scs->total_process_init_count += (scs->rest_process_init_count = clamp(4, 1, max_rest_proc));
     } else if (lp <= PARALLEL_LEVEL_5 || scs->input_resolution <= INPUT_SIZE_1080p_RANGE) {
         uint8_t pa_processes = scs->static_config.film_grain_denoise_strength ? 20 : 4;
         if (scs->static_config.pass == ENC_FIRST_PASS) {
@@ -3316,8 +3309,8 @@ static void derive_tf_params(SequenceControlSet* scs) {
         tf_level = 0;
     } else if (enc_mode <= ENC_M3) {
         tf_level = 1;
-    } else if (enc_mode <= ENC_M5) {
-        tf_level = scs->static_config.rk3588_fast ? 5 : 2;
+    } else if (enc_mode <= ENC_M4) {
+        tf_level = 2;
     } else if (enc_mode <= ENC_M7) {
         tf_level = 5;
     } else {
@@ -3695,16 +3688,13 @@ void set_qp_based_th_scaling_ctrls_all_intra(SequenceControlSet* scs) {
 
 // Pick the superblock size from the resolution, then clamp it to the frame's shorter side
 static uint32_t select_sb_size(const SequenceControlSet* scs) {
-    // Smaller superblocks expose more independent work on the encoder rows.
-    if (scs->static_config.rk3588_fast) {
-        return 64;
-    }
     uint32_t chosen;
     if (scs->static_config.enc_mode <= ENC_M2) {
         chosen = scs->input_resolution < INPUT_SIZE_720p_RANGE ? 128 : 256;
-    } else if (scs->static_config.enc_mode <= ENC_M6) {
+    } else if (scs->static_config.enc_mode <= ENC_M4) {
         chosen = scs->input_resolution >= INPUT_SIZE_4K_RANGE ? 256 : 128;
     } else {
+        // Smaller 64x64 superblocks expose 4x more independent wavefront rows on M5+.
         chosen = 64;
     }
 
@@ -3987,7 +3977,7 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     } else {
         if (scs->static_config.enc_mode <= ENC_MRS) {
             mrp_level = 1;
-        } else if (scs->static_config.enc_mode <= ENC_M5) {
+        } else if (scs->static_config.enc_mode <= ENC_M4) {
             mrp_level = 2;
         } else if (scs->static_config.enc_mode <= ENC_M8) {
             mrp_level = 6;
@@ -4001,25 +3991,25 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
             }
         }
     }
-    // Limit the reference list to five and refine the first PME reference.
-    // Leave the M5 sequence preset intact for buffer sizing and other tools.
-    const bool fast_search = scs->static_config.rk3588_fast != 0;
-    set_mrp_ctrl(scs, fast_search ? 6 : mrp_level);
-    const EncMode ref_mode = fast_search ? ENC_M6 : scs->static_config.enc_mode;
+    const bool rk_fast_m5 = !scs->allintra && !scs->static_config.rtc && scs->static_config.enc_mode >= ENC_M5;
+    set_mrp_ctrl(scs, mrp_level);
     uint8_t implicit_ref_level = 0;
-    // Implicit ref mapping is off for S-frames
-    if (!scs->static_config.sframe_dist && !scs->static_config.sframe_posi.sframe_posis) {
+    // Implicit ref mapping is off for S-frames and for RK3588 M5+ (removes the all-DPB-slots barrier in pic_mgr)
+    if (!scs->static_config.sframe_dist && !scs->static_config.sframe_posi.sframe_posis && !rk_fast_m5) {
         implicit_ref_level = scs->allintra ? svt_aom_get_implicit_ref_level_allintra(scs->static_config.enc_mode)
             : scs->static_config.rtc       ? svt_aom_get_implicit_ref_level_rtc(scs->static_config.enc_mode)
-                                           : svt_aom_get_implicit_ref_level_default(ref_mode);
+                                           : svt_aom_get_implicit_ref_level_default(scs->static_config.enc_mode);
     }
     set_implicit_ref_ctrls(&scs->implicit_ref_ctrls, implicit_ref_level);
-    set_tip_ctrls(&scs->tip_ctrls, svt_aom_get_tip_level(fast_search ? ENC_M7 : scs->static_config.enc_mode));
+    set_tip_ctrls(&scs->tip_ctrls, svt_aom_get_tip_level(rk_fast_m5 ? ENC_M7 : scs->static_config.enc_mode));
     set_opfl_ctrls(&scs->opfl_ctrls,
-                   svt_aom_get_opfl_level(ref_mode, scs->static_config.fast_decode, scs->input_resolution));
-    set_refinemv_ctrls(
-        &scs->refinemv_ctrls,
-        svt_aom_get_refinemv_level(scs->static_config.enc_mode, scs->static_config.fast_decode, scs->input_resolution));
+                   svt_aom_get_opfl_level(rk_fast_m5 ? ENC_M6 : scs->static_config.enc_mode,
+                                          scs->static_config.fast_decode,
+                                          scs->input_resolution));
+    set_refinemv_ctrls(&scs->refinemv_ctrls,
+                       rk_fast_m5 ? 2
+                                  : svt_aom_get_refinemv_level(
+                                        scs->static_config.enc_mode, scs->static_config.fast_decode, scs->input_resolution));
     set_mvd_sign_derive_ctrls(&scs->mvd_sign_derive_ctrls,
                               svt_aom_get_mvd_sign_derive_level(scs->static_config.enc_mode));
     set_sdp_ctrls(&scs->sdp_ctrls, svt_aom_get_sdp_level(scs->static_config.enc_mode));
@@ -4170,7 +4160,6 @@ static void copy_api_from_app(SequenceControlSet* scs, SvtAv2EncConfiguration* c
 
     // Decoder Optimization Flag
     scs->static_config.fast_decode = config_struct->fast_decode;
-    scs->static_config.rk3588_fast = config_struct->rk3588_fast;
 
     //Film Grain
     scs->static_config.film_grain_denoise_strength = config_struct->film_grain_denoise_strength;

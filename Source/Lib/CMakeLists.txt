@@ -157,16 +157,6 @@ endif()
 target_link_libraries(svtav2 PUBLIC  "$<BUILD_INTERFACE:${PLATFORM_LIBS}>"
                                 PRIVATE "$<INSTALL_INTERFACE:${PLATFORM_LIBS}>")
 
-option(SVT_AV2_OPENCL_ME "Build experimental RK3588 OpenCL motion search" OFF)
-if(SVT_AV2_OPENCL_ME)
-    find_package(OpenCL 1.2 REQUIRED)
-    target_sources(CODEC PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Codec/gpu_me.c)
-    target_include_directories(CODEC PRIVATE ${OpenCL_INCLUDE_DIRS})
-    target_compile_definitions(CODEC PRIVATE SVT_AV2_OPENCL_ME=1)
-    target_link_libraries(svtav2 PRIVATE ${OpenCL_LIBRARIES})
-    list(APPEND PC_LIBS_PRIVATE -lOpenCL)
-endif()
-
 file(GLOB API_HEADERS ${PROJECT_SOURCE_DIR}/Source/API/*.h)
 set_target_properties(svtav2 PROPERTIES PUBLIC_HEADER "${API_HEADERS}")
 

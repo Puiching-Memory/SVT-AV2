@@ -15,9 +15,6 @@
 
 #include "aom_dsp_rtcd.h"
 #include "pcs.h"
-#if defined(SVT_AV2_OPENCL_ME)
-#include "gpu_me.h"
-#endif
 #include "sequence_control_set.h"
 #include "motion_estimation.h"
 #include "utility.h"
@@ -1536,11 +1533,6 @@ static void integer_search_b64(PictureParentControlSet* pcs, MeContext* me_ctx, 
         y_top_left_search_region = (int16_t)(b64_origin_y) + y_search_area_origin;
         open_loop_me_fullpel_search_sblock(
             me_ctx, ref, x_search_area_origin, y_search_area_origin, search_area_width, search_area_height);
-#if defined(SVT_AV2_OPENCL_ME)
-        if (me_ctx->me_type == ME_OPEN_LOOP && pcs->gpu_me_frame && !me_ctx->me_mv_sad_per_bit) {
-            svt_gpu_merge(pcs->gpu_me_frame, me_ctx, ref, b64_origin_x, b64_origin_y);
-        }
-#endif
         // back to pure SAD for the ME consumers
         if (me_ctx->me_mv_sad_per_bit) {
             me_mv_cost_remove(me_ctx, ref);
@@ -1837,16 +1829,6 @@ static void get_hme_l0_search_area(MeContext* me_ctx, int ref, uint16_t dist, in
     *sa_height = search_area_height;
 }
 
-#if defined(SVT_AV2_OPENCL_ME)
-// Derive the same per-reference windows for the picture-wide GPU launch.
-// The fast profile disables motion-dependent L0 resizing.
-void svt_gpu_hme_window(MeContext* me, int ref, uint16_t dist, int16_t* sw, int16_t* sh) {
-    SearchAreaMinMax saved = me->hme_l0_sa;
-    get_hme_l0_search_area(me, ref, dist, sw, sh);
-    me->hme_l0_sa = saved;
-}
-#endif
-
 //this functions returns the worst quadrant in terms of sad.
 //it is implemented w/o for loops to get away from a VS2022 compiler issue.
 //it then assumes a fixed quadrant sizes of 2 each direction.
@@ -1941,18 +1923,8 @@ static void hme_level0_b64(PictureParentControlSet* pcs, uint32_t org_x, uint32_
         // Get the HME L0 search dimensions for the current frame
         int16_t sa_width = 0, sa_height = 0;
         get_hme_l0_search_area(me_ctx, ref, dist, &sa_width, &sa_height);
-#if defined(SVT_AV2_OPENCL_ME)
-        const SvtGpuHme* gpu = pcs->gpu_me_frame && me_ctx->me_type == ME_OPEN_LOOP
-            ? svt_gpu_hme_get(pcs->gpu_me_frame, me_ctx, ref, org_x, org_y, 0, sa_width, sa_height)
-            : NULL;
-#endif
         for (uint8_t sr_h = 0; sr_h < me_ctx->num_hme_sa_h; sr_h++) {
             for (uint8_t sr_w = 0; sr_w < me_ctx->num_hme_sa_w; sr_w++) {
-#if defined(SVT_AV2_OPENCL_ME)
-                if (gpu && svt_gpu_hme_pick(pcs->gpu_me_frame, gpu, me_ctx, ref, sr_w, sr_h, 0)) {
-                    continue;
-                }
-#endif
                 hme_level_0(me_ctx,
                             ((int16_t)org_x) >> 2,
                             ((int16_t)org_y) >> 2,
@@ -2030,11 +2002,6 @@ static void hme_level1_b64(PictureParentControlSet* pcs, uint32_t org_x, uint32_
             }
             continue;
         }
-#if defined(SVT_AV2_OPENCL_ME)
-        const SvtGpuHme* gpu = pcs->gpu_me_frame && me_ctx->me_type == ME_OPEN_LOOP
-            ? svt_gpu_hme_get(pcs->gpu_me_frame, me_ctx, ref, org_x, org_y, 1, me_ctx->hme_l1_sa.width, me_ctx->hme_l1_sa.height)
-            : NULL;
-#endif
         for (uint8_t sr_h = 0; sr_h < me_ctx->num_hme_sa_h; sr_h++) {
             for (uint8_t sr_w = 0; sr_w < me_ctx->num_hme_sa_w; sr_w++) {
                 if (me_ctx->prev_me_stage_based_exit_th) {
@@ -2048,11 +2015,6 @@ static void hme_level1_b64(PictureParentControlSet* pcs, uint32_t org_x, uint32_
                     }
                 }
 
-#if defined(SVT_AV2_OPENCL_ME)
-                if (gpu && svt_gpu_hme_pick(pcs->gpu_me_frame, gpu, me_ctx, ref, sr_w, sr_h, 1)) {
-                    continue;
-                }
-#endif
                 hme_level_1(me_ctx,
                             ((int16_t)org_x) >> 1,
                             ((int16_t)org_y) >> 1,

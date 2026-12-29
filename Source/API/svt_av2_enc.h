@@ -1022,13 +1022,9 @@ typedef struct SvtAv2EncConfiguration {
      * Default is 0. */
     int8_t multiview_dep_qindex_offset;
 
-    /** Opt-in reduced search for single-pass M5 random access on RK3588.
-     * 0 keeps the normal preset. 1 selects the fast search profile. */
-    uint8_t rk3588_fast;
-
     // clang-format off
-    /* Reserve space for additions without changing the public structure size. */
-    uint8_t padding[127];
+    /* Add 128 Byte Padding to Struct to avoid changing the size of the public configuration struct */
+    uint8_t padding[128];
 
     // clang-format on
 } SvtAv2EncConfiguration;

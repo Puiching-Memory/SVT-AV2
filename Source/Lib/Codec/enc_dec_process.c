@@ -1522,6 +1522,7 @@ static void update_sb_cdf_and_rate_est(PictureControlSet* pcs, EncDecContext* ed
     }
     // Per-SB rate-est refresh of the syntax elements (adaptive: uses this SB's propagated CDF context)
     if (pcs->cdf_ctrl.update_se) {
+        ed_ctx->last_rate_est_se_gen = 0;
         svt_av2_fill_mode_rates(
             ppcs->av2_cm, &ed_ctx->md_ctx->rate_est_table->mode_costs, &pcs->ec_ctx_array[sb_index]);
 
@@ -1540,6 +1541,7 @@ static void update_sb_cdf_and_rate_est(PictureControlSet* pcs, EncDecContext* ed
     }
     // Per-SB rate-est refresh of the coeff costs (adaptive: uses this SB's propagated CDF context)
     if (pcs->cdf_ctrl.update_coef) {
+        ed_ctx->last_rate_est_coef_gen = 0;
         svt_av2_fill_coeff_costs(
             &ed_ctx->md_ctx->rate_est_table->coeff_costs, &pcs->ec_ctx_array[sb_index], av2_num_planes(ppcs->av2_cm));
     }
@@ -1691,28 +1693,29 @@ SvtErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                 return return_error;
             }
         } else {
-            // Initialize non-adaptive rate costs independently of CDF updates.
-            // Enabled sub-flags are refreshed per SB in update_sb_cdf_and_rate_est().
-            if (!pcs->cdf_ctrl.update_se) {
-                svt_av2_fill_mode_rates(
-                    ppcs->av2_cm, &ed_ctx->md_ctx->rate_est_table->mode_costs, &pcs->md_frame_context);
-
+            // Initialize non-adaptive rate costs once per (worker, frame) by copying from the
+            // frame tables already built in md_config_process (init_frame_rate_tables).
+            if (!pcs->cdf_ctrl.update_se && ed_ctx->last_rate_est_se_gen != pcs->rate_est_gen) {
+                svt_memcpy(&ed_ctx->md_ctx->rate_est_table->mode_costs,
+                           &pcs->md_rate_est_ctx->mode_costs,
+                           sizeof(pcs->md_rate_est_ctx->mode_costs));
                 if (pcs->slice_type != I_SLICE) {
-                    svt_av2_fill_mv_costs(&pcs->md_frame_context,
-                                          ppcs->av2_cm->features.cur_frame_force_integer_mv,
-                                          ppcs->av2_cm->features.fr_mv_precision,
-                                          ppcs->av2_cm->features.use_pb_mv_precision,
-                                          &ed_ctx->md_ctx->rate_est_table->mv_costs);
+                    svt_memcpy(&ed_ctx->md_ctx->rate_est_table->mv_costs,
+                               &pcs->md_rate_est_ctx->mv_costs,
+                               sizeof(pcs->md_rate_est_ctx->mv_costs));
                 }
                 if (ppcs->av2_cm->features.allow_intrabc) {
-                    svt_av2_fill_dv_costs(&ed_ctx->md_ctx->rate_est_table->dv_costs,
-                                          &pcs->md_frame_context,
-                                          &ed_ctx->md_ctx->rate_est_table->mv_costs);
+                    svt_memcpy(&ed_ctx->md_ctx->rate_est_table->dv_costs,
+                               &pcs->md_rate_est_ctx->dv_costs,
+                               sizeof(pcs->md_rate_est_ctx->dv_costs));
                 }
+                ed_ctx->last_rate_est_se_gen = pcs->rate_est_gen;
             }
-            if (!pcs->cdf_ctrl.update_coef) {
-                svt_av2_fill_coeff_costs(
-                    &ed_ctx->md_ctx->rate_est_table->coeff_costs, &pcs->md_frame_context, av2_num_planes(ppcs->av2_cm));
+            if (!pcs->cdf_ctrl.update_coef && ed_ctx->last_rate_est_coef_gen != pcs->rate_est_gen) {
+                svt_memcpy(&ed_ctx->md_ctx->rate_est_table->coeff_costs,
+                           &pcs->md_rate_est_ctx->coeff_costs,
+                           sizeof(pcs->md_rate_est_ctx->coeff_costs));
+                ed_ctx->last_rate_est_coef_gen = pcs->rate_est_gen;
             }
             // Segment-loop
             for (;;) {

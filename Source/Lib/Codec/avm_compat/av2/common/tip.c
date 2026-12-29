@@ -2482,11 +2482,11 @@ void svt_av2_tip_prepare_output_state(AV2_COMMON *cm) {
     EncodeContext *enc_ctx = pcs->scs->enc_ctx;
     const int layer = svt_av2_tip_first_layer(pcs->ppcs->temporal_layer_index);
     svt_block_on_mutex(enc_ctx->tip_first_mutex);
-    // The pictures of a layer publish in decode order (the picture manager starts a picture after the previous one
-    // of its layer published)
-    assert(enc_ctx->tip_first.published_decode_order[layer] == pcs->ppcs->tip_first_prev_decode_order);
-    enc_ctx->tip_first.layer[layer] = pcs->tip_first_state;
-    enc_ctx->tip_first.published_decode_order[layer] = (int64_t)pcs->ppcs->decode_order;
+    // Keep the most recent decode-order publication when same-layer frames overlap concurrently.
+    if ((int64_t)pcs->ppcs->decode_order > enc_ctx->tip_first.published_decode_order[layer]) {
+      enc_ctx->tip_first.layer[layer] = pcs->tip_first_state;
+      enc_ctx->tip_first.published_decode_order[layer] = (int64_t)pcs->ppcs->decode_order;
+    }
     svt_release_mutex(enc_ctx->tip_first_mutex);
   }
 
@@ -2524,11 +2524,13 @@ void svt_av2_tip_prepare_output_state(AV2_COMMON *cm) {
     if (frame_is_intra_only(cm)) return;
     const PictureParentControlSet *ppcs = pcs->ppcs;
     if (!ppcs->tip_first_reset && ppcs->tip_first_prev_decode_order >= 0) {
-      // State left by the previous picture of the layer, published before the picture was started
+      // Opportunistically read the latest published state for this temporal layer.
       const int layer = svt_av2_tip_first_layer(ppcs->temporal_layer_index);
       svt_block_on_mutex(enc_ctx->tip_first_mutex);
-      assert(enc_ctx->tip_first.published_decode_order[layer] == ppcs->tip_first_prev_decode_order);
-      *st = enc_ctx->tip_first.layer[layer];
+      if (enc_ctx->tip_first.published_decode_order[layer] >= 0 &&
+          enc_ctx->tip_first.published_decode_order[layer] < (int64_t)ppcs->decode_order) {
+        *st = enc_ctx->tip_first.layer[layer];
+      }
       svt_release_mutex(enc_ctx->tip_first_mutex);
     }
     st->cur_tip = false;

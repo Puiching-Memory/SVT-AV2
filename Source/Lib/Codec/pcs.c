@@ -14,9 +14,6 @@
 
 #include "definitions.h"
 #include "pcs.h"
-#if defined(SVT_AV2_OPENCL_ME)
-#include "gpu_me.h"
-#endif
 #include "sequence_control_set.h"
 #include "pic_buffer_desc.h"
 #include "utility.h"
@@ -1078,9 +1075,6 @@ static void picture_parent_control_set_dctor(Ptr ptr) {
     SVT_FREE_ARRAY(obj->av2_cm);
 
     SVT_FREE_ARRAY(obj->av1x);
-#if defined(SVT_AV2_OPENCL_ME)
-    svt_gpu_frame_free(&obj->gpu_me_frame);
-#endif
     SVT_DESTROY_MUTEX(obj->me_processed_b64_mutex);
     SVT_DESTROY_SEMAPHORE(obj->temp_filt_done_semaphore);
     SVT_DESTROY_MUTEX(obj->temp_filt_mutex);

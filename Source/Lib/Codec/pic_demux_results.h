@@ -36,6 +36,7 @@ typedef struct PictureDemuxResults {
     uint64_t                   picture_number;
     uint8_t                    view_id; // reference and feedback messages are for picture (picture_number, view_id)
     uint64_t                   decode_order;
+    bool                       frame_context_updated;
 } PictureDemuxResults;
 
 typedef struct PictureResultInitData {
