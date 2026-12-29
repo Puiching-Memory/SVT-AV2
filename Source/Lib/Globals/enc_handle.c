@@ -170,19 +170,13 @@ static const char* get_asm_level_name_str(SvtCpuFlags cpu_flags) {
 }
 
 #if defined(SVT_RK3588_AFFINITY)
-// Pin serial/critical-path pipeline stages (picture manager, rate control,
-// MDC, DLF, loop restoration, entropy coding, packetization) onto the four
-// high-capacity Cortex-A76 cores so no single frame stalls on an A55 core.
-// Keep throughput-parallel stages (PA, ME, TPL, CDEF, EncDec) on the full
-// 8-core mask so all 4xA76 + 4xA55 cores stay saturated across concurrent frames.
-static void set_rk3588_affinity(EncHandle* enc, const SequenceControlSet* scs) {
-    cpu_set_t allowed, big;
+// Detect an unrestricted 8-core 4+4 big.LITTLE topology (RK3588: 4xA76 + 4xA55)
+// using Linux scheduler CPU capacities rather than hardcoding CPU numbers.
+static bool detect_rk3588_topology(cpu_set_t* big_out, cpu_set_t* little_out) {
+    cpu_set_t allowed, big, little;
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 || CPU_COUNT(&allowed) != 8) {
-        return;
+        return false;
     }
-
-    // Read Linux scheduler capacity instead of assuming CPU numbering.
-    // RK3588 has two A76 frequency domains with slightly different maxima.
     unsigned capacity[8] = {0};
     unsigned peak        = 0;
     for (int cpu = 0; cpu < 8; ++cpu) {
@@ -196,51 +190,201 @@ static void set_rk3588_affinity(EncHandle* enc, const SequenceControlSet* scs) {
             fclose(f);
         }
         if (capacity[cpu] == 0) {
-            return;
+            return false;
         }
         peak = MAX(peak, capacity[cpu]);
     }
     CPU_ZERO(&big);
+    CPU_ZERO(&little);
     for (int cpu = 0; cpu < 8; ++cpu) {
         if (capacity[cpu] >= peak - peak / 4) {
             CPU_SET(cpu, &big);
+        } else {
+            CPU_SET(cpu, &little);
         }
     }
-    if (CPU_COUNT(&big) != 4) {
+    if (CPU_COUNT(&big) != 4 || CPU_COUNT(&little) != 4) {
+        return false;
+    }
+    if (big_out) {
+        *big_out = big;
+    }
+    if (little_out) {
+        *little_out = little;
+    }
+    return true;
+}
+
+static void rk3588_set_thread_mask_prio(Handle handle, const cpu_set_t* mask, int fifo_prio, unsigned* failed) {
+    const pthread_t* tid = (const pthread_t*)handle;
+    if (!tid || pthread_setaffinity_np(*tid, sizeof(*mask), mask) != 0) {
+        ++(*failed);
+        return;
+    }
+    if (fifo_prio > 0 && !geteuid()) {
+        struct sched_param sp = {.sched_priority = fifo_prio};
+        (void)pthread_setschedparam(*tid, SCHED_FIFO, &sp);
+    }
+}
+
+// Configure Big-First (closed-loop) and dynamic open-loop (ME) consumer
+// priorities on SystemResource MuxingQueues BEFORE worker threads are spawned.
+static void configure_rk3588_queues(EncHandle* enc, const SequenceControlSet* scs) {
+    if (!scs->rk3588_asym_sched) {
+        return;
+    }
+    // Closed-loop stages: [0..big-1] = Big A76 (front), [big..count-1] = Little A55 (back)
+    for (uint32_t i = scs->rk3588_encdec_big_count; i < scs->enc_dec_process_init_count; ++i) {
+        svt_system_resource_set_consumer_low_priority(enc->enc_dec_tasks_resource_ptr, i, true);
+    }
+    for (uint32_t i = scs->rk3588_dlf_big_count; i < scs->dlf_process_init_count; ++i) {
+        svt_system_resource_set_consumer_low_priority(enc->enc_dec_results_resource_ptr, i, true);
+    }
+    for (uint32_t i = scs->rk3588_cdef_big_count; i < scs->cdef_process_init_count; ++i) {
+        svt_system_resource_set_consumer_low_priority(enc->dlf_results_resource_ptr, i, true);
+    }
+    for (uint32_t i = scs->rk3588_rest_big_count; i < scs->rest_process_init_count; ++i) {
+        svt_system_resource_set_consumer_low_priority(enc->cdef_results_resource_ptr, i, true);
+    }
+    for (uint32_t i = scs->rk3588_ec_big_count; i < scs->entropy_coding_process_init_count; ++i) {
+        svt_system_resource_set_consumer_low_priority(enc->rest_results_resource_ptr, i, true);
+    }
+    // Open-loop ME: 4 Big A76 + 4 Little A55, dynamic dispatch (all 8 cores during
+    // startup / A76 bubbles, strictly 4xA55 while EncDec saturates 4xA76).
+    for (uint32_t i = scs->rk3588_me_big_count; i < scs->motion_estimation_process_init_count; ++i) {
+        svt_system_resource_set_consumer_low_priority(enc->picture_decision_results_resource_ptr, i, true);
+    }
+    if (scs->rk3588_me_big_count > 0 && scs->rk3588_me_big_count < scs->motion_estimation_process_init_count) {
+        svt_system_resource_set_big_busy_ref(enc->picture_decision_results_resource_ptr,
+                                             enc->enc_dec_tasks_resource_ptr);
+    }
+}
+
+static void set_rk3588_affinity(EncHandle* enc, const SequenceControlSet* scs) {
+    cpu_set_t big, little;
+    if (!detect_rk3588_topology(&big, &little)) {
+        return;
+    }
+    unsigned failed = 0;
+
+    if (!scs->rk3588_asym_sched) {
+        // Fallback for all-intra / low-delay / >1080p: keep critical closed-loop on 4xA76
+        const struct {
+            Handle*  threads;
+            uint32_t count;
+        } stages[] = {
+            {&enc->initial_rate_control_thread_handle, 1},
+            {enc->source_based_operations_thread_handle_array, scs->source_based_operations_process_init_count},
+            {enc->tpl_disp_thread_handle_array, scs->tpl_disp_process_init_count},
+            {&enc->picture_manager_thread_handle, 1},
+            {&enc->rate_control_thread_handle, 1},
+            {enc->mode_decision_configuration_thread_handle_array, scs->mode_decision_configuration_process_init_count},
+            {enc->enc_dec_thread_handle_array, scs->enc_dec_process_init_count},
+            {enc->dlf_thread_handle_array, scs->dlf_process_init_count},
+            {enc->cdef_thread_handle_array, scs->cdef_process_init_count},
+            {enc->rest_thread_handle_array, scs->rest_process_init_count},
+            {enc->entropy_coding_thread_handle_array, scs->entropy_coding_process_init_count},
+            {&enc->packetization_thread_handle, 1},
+        };
+        for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
+            for (uint32_t j = 0; j < stages[i].count; ++j) {
+                rk3588_set_thread_mask_prio(stages[i].threads[j], &big, 0, &failed);
+            }
+        }
+        if (failed) {
+            SVT_WARN("RK3588 affinity failed for %u worker(s).\n", failed);
+        }
         return;
     }
 
-    const struct {
-        Handle*  threads;
-        uint32_t count;
-    } stages[] = {
-        {&enc->initial_rate_control_thread_handle, 1},
-        {enc->source_based_operations_thread_handle_array, scs->source_based_operations_process_init_count},
-        {enc->tpl_disp_thread_handle_array, scs->tpl_disp_process_init_count},
-        {&enc->picture_manager_thread_handle, 1},
-        {&enc->rate_control_thread_handle, 1},
-        {enc->mode_decision_configuration_thread_handle_array, scs->mode_decision_configuration_process_init_count},
-        {enc->enc_dec_thread_handle_array, scs->enc_dec_process_init_count},
-        {enc->dlf_thread_handle_array, scs->dlf_process_init_count},
-        {enc->cdef_thread_handle_array, scs->cdef_process_init_count},
-        {enc->rest_thread_handle_array, scs->rest_process_init_count},
-        {enc->entropy_coding_thread_handle_array, scs->entropy_coding_process_init_count},
-        {&enc->packetization_thread_handle, 1},
-    };
+    // Tiered RT priorities (when running as root; no-op for non-root):
+    // A76: Control(95) > EC(93) > DLF/CDEF/Rest(92) > TPL(91) > EncDec(90) > ME(88)
+    // A55: OpenLoopCtrl(85) > ME(82) > NonRefFilters(79) > EncDec(78)
+    const int p_ctrl_big = 95;
+    const int p_ec_big   = 93;
+    const int p_flt_big  = 92;
+    const int p_tpl_big  = 91;
+    const int p_ed_big   = 90;
+    const int p_me_big   = 88;
+    const int p_ctrl_lit = 85;
+    const int p_me_lit   = 82;
+    const int p_flt_lit  = 79;
+    const int p_ed_lit   = 78;
 
-    unsigned failed = 0;
-    for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
-        for (uint32_t j = 0; j < stages[i].count; ++j) {
-            const pthread_t* tid = (const pthread_t*)stages[i].threads[j];
-            if (!tid || pthread_setaffinity_np(*tid, sizeof(big), &big) != 0) {
-                ++failed;
-            }
+    // Light open-loop serial stages on 4xA55
+    rk3588_set_thread_mask_prio(enc->resource_coordination_thread_handle, &little, p_ctrl_lit, &failed);
+    for (uint32_t j = 0; j < scs->picture_analysis_process_init_count; ++j) {
+        rk3588_set_thread_mask_prio(enc->picture_analysis_thread_handle_array[j], &little, p_ctrl_lit, &failed);
+    }
+    rk3588_set_thread_mask_prio(enc->picture_decision_thread_handle, &little, p_ctrl_lit, &failed);
+    rk3588_set_thread_mask_prio(enc->initial_rate_control_thread_handle, &little, p_ctrl_lit, &failed);
+
+    // Critical control and TPL stages on 4xA76
+    for (uint32_t j = 0; j < scs->source_based_operations_process_init_count; ++j) {
+        rk3588_set_thread_mask_prio(enc->source_based_operations_thread_handle_array[j], &big, p_flt_big, &failed);
+    }
+    for (uint32_t j = 0; j < scs->tpl_disp_process_init_count; ++j) {
+        rk3588_set_thread_mask_prio(enc->tpl_disp_thread_handle_array[j], &big, p_tpl_big, &failed);
+    }
+    rk3588_set_thread_mask_prio(enc->picture_manager_thread_handle, &big, p_ctrl_big, &failed);
+    rk3588_set_thread_mask_prio(enc->rate_control_thread_handle, &big, p_ctrl_big, &failed);
+    for (uint32_t j = 0; j < scs->mode_decision_configuration_process_init_count; ++j) {
+        rk3588_set_thread_mask_prio(enc->mode_decision_configuration_thread_handle_array[j], &big, p_ctrl_big, &failed);
+    }
+    rk3588_set_thread_mask_prio(enc->packetization_thread_handle, &big, p_ctrl_big, &failed);
+
+    // Open-loop ME: [0..me_big-1]=Big, [me_big..n-1]=Little
+    for (uint32_t j = 0; j < scs->motion_estimation_process_init_count; ++j) {
+        if (j < scs->rk3588_me_big_count) {
+            rk3588_set_thread_mask_prio(enc->motion_estimation_thread_handle_array[j], &big, p_me_big, &failed);
+        } else {
+            rk3588_set_thread_mask_prio(enc->motion_estimation_thread_handle_array[j], &little, p_me_lit, &failed);
         }
     }
+
+    // Closed-loop hybrid stages: [0..big-1] on 4xA76, [big..n-1] on 4xA55
+    for (uint32_t j = 0; j < scs->enc_dec_process_init_count; ++j) {
+        if (j < scs->rk3588_encdec_big_count) {
+            rk3588_set_thread_mask_prio(enc->enc_dec_thread_handle_array[j], &big, p_ed_big, &failed);
+        } else {
+            rk3588_set_thread_mask_prio(enc->enc_dec_thread_handle_array[j], &little, p_ed_lit, &failed);
+        }
+    }
+    for (uint32_t j = 0; j < scs->dlf_process_init_count; ++j) {
+        if (j < scs->rk3588_dlf_big_count) {
+            rk3588_set_thread_mask_prio(enc->dlf_thread_handle_array[j], &big, p_flt_big, &failed);
+        } else {
+            rk3588_set_thread_mask_prio(enc->dlf_thread_handle_array[j], &little, p_flt_lit, &failed);
+        }
+    }
+    for (uint32_t j = 0; j < scs->cdef_process_init_count; ++j) {
+        if (j < scs->rk3588_cdef_big_count) {
+            rk3588_set_thread_mask_prio(enc->cdef_thread_handle_array[j], &big, p_flt_big, &failed);
+        } else {
+            rk3588_set_thread_mask_prio(enc->cdef_thread_handle_array[j], &little, p_flt_lit, &failed);
+        }
+    }
+    for (uint32_t j = 0; j < scs->rest_process_init_count; ++j) {
+        if (j < scs->rk3588_rest_big_count) {
+            rk3588_set_thread_mask_prio(enc->rest_thread_handle_array[j], &big, p_flt_big, &failed);
+        } else {
+            rk3588_set_thread_mask_prio(enc->rest_thread_handle_array[j], &little, p_flt_lit, &failed);
+        }
+    }
+    for (uint32_t j = 0; j < scs->entropy_coding_process_init_count; ++j) {
+        if (j < scs->rk3588_ec_big_count) {
+            rk3588_set_thread_mask_prio(enc->entropy_coding_thread_handle_array[j], &big, p_ec_big, &failed);
+        } else {
+            rk3588_set_thread_mask_prio(enc->entropy_coding_thread_handle_array[j], &little, p_flt_lit, &failed);
+        }
+    }
+
     if (failed) {
         SVT_WARN("RK3588 affinity failed for %u worker(s).\n", failed);
     } else {
-        SVT_INFO("RK3588 big.LITTLE scheduling enabled (serial stages on 4xA76, parallel stages on all 8 CPUs).\n");
+        SVT_INFO("RK3588 8-core asymmetric scheduling enabled (child=%u, ED=4xA76+4xA55, total=%u workers).\n",
+                 scs->picture_control_set_pool_init_count_child,
+                 scs->total_process_init_count);
     }
 }
 #endif
@@ -562,7 +706,22 @@ static SvtErrorType load_default_buffer_configuration_settings(SequenceControlSe
     } else if (lp <= PARALLEL_LEVEL_2) {
         scs->picture_control_set_pool_init_count_child = scs->enc_dec_pool_init_count = clamp(2, min_child, max_child);
     } else {
-        scs->picture_control_set_pool_init_count_child = scs->enc_dec_pool_init_count = clamp(4, min_child, max_child);
+        uint32_t child_target = 4;
+#if defined(SVT_RK3588_AFFINITY)
+        scs->rk3588_asym_sched = false;
+        if (!is_low_delay && !scs->allintra && scs->static_config.pass != ENC_FIRST_PASS &&
+            scs->input_resolution <= INPUT_SIZE_1080p_RANGE && !scs->static_config.avif &&
+            detect_rk3588_topology(NULL, NULL)) {
+            scs->rk3588_asym_sched = true;
+            // Deeper closed-loop buffer pool lets PicMgr overlap next-MG Ref frames (A76)
+            // with current-MG non-ref frames (A55); fast presets (M10+) keep 6-8 for L3 locality.
+            child_target = (scs->static_config.enc_mode >= ENC_M12)   ? 6u
+                : (scs->static_config.enc_mode >= ENC_M10)            ? 8u
+                                                                      : 10u;
+        }
+#endif
+        scs->picture_control_set_pool_init_count_child = scs->enc_dec_pool_init_count = clamp(
+            child_target, min_child, max_child);
     }
 
     if (scs->static_config.avif) {
@@ -683,6 +842,57 @@ static SvtErrorType load_default_buffer_configuration_settings(SequenceControlSe
         scs->total_process_init_count += (scs->dlf_process_init_count = 1);
         scs->total_process_init_count += (scs->cdef_process_init_count = 1);
         scs->total_process_init_count += (scs->rest_process_init_count = 1);
+#if defined(SVT_RK3588_AFFINITY)
+    } else if (scs->rk3588_asym_sched) {
+        const uint8_t pa_processes = scs->static_config.film_grain_denoise_strength ? 4 : 1;
+        const bool    has_cdef     = (scs->static_config.cdef_level != 0) &&
+            !(scs->static_config.cdef_level == DEFAULT && !scs->allintra && !scs->static_config.rtc &&
+              scs->static_config.enc_mode >= ENC_M12);
+        const bool has_rest =
+            !((scs->static_config.enable_restoration_filtering == 0 ||
+               (scs->static_config.enable_restoration_filtering == DEFAULT && !scs->allintra &&
+                !scs->static_config.rtc && scs->static_config.enc_mode >= ENC_M8)) &&
+              (scs->static_config.enable_gdf == 0 ||
+               (scs->static_config.enable_gdf == DEFAULT && !scs->allintra && !scs->static_config.rtc &&
+                scs->static_config.enc_mode >= ENC_M8)));
+
+        // Fast presets (M10+) have sub-ms per-SB latency on A55 so mid-wavefront ref rows
+        // can safely offload to A55 with a tail guard; heavy presets (M5-M9) restrict A55
+        // to non-reference frames and offload non-ref filters when LR/GDF are active.
+        scs->rk3588_ed_mid_wavefront = (scs->static_config.enc_mode >= ENC_M10);
+        const bool aux_split         = has_rest;
+
+        const uint32_t ed_total      = clamp(8u, 4u, max_md_proc);
+        scs->rk3588_encdec_big_count = (uint8_t)MIN(4u, ed_total);
+
+        const uint32_t me_total      = clamp(8u, 1u, max_me_proc);
+        scs->rk3588_me_big_count     = (uint8_t)MIN(4u, me_total);
+
+        const uint32_t tpl_total     = scs->tpl ? clamp(4u, 1u, max_tpl_proc) : 1u;
+
+        const uint32_t dlf_total  = clamp(aux_split ? 3u : 2u, 1u, max_dlf_proc);
+        const uint32_t cdef_total = has_cdef ? clamp(aux_split ? 6u : 4u, 1u, max_cdef_proc) : 1u;
+        const uint32_t rest_total = has_rest ? clamp(4u, 1u, max_rest_proc) : 1u;
+        const uint32_t ec_total   = clamp(aux_split ? 3u : 2u, 1u, max_ec_proc);
+
+        scs->rk3588_dlf_big_count  = (uint8_t)(aux_split ? MIN(2u, dlf_total) : dlf_total);
+        scs->rk3588_cdef_big_count = (uint8_t)(has_cdef && aux_split ? MIN(4u, cdef_total) : cdef_total);
+        scs->rk3588_rest_big_count = (uint8_t)(has_rest ? MIN(2u, rest_total) : rest_total);
+        scs->rk3588_ec_big_count   = (uint8_t)(aux_split ? MIN(2u, ec_total) : ec_total);
+
+        scs->total_process_init_count += (scs->source_based_operations_process_init_count = 1);
+        scs->total_process_init_count += (scs->picture_analysis_process_init_count = clamp(
+                                              pa_processes, 1, max_pa_proc));
+        scs->total_process_init_count += (scs->motion_estimation_process_init_count = me_total);
+        scs->total_process_init_count += (scs->tpl_disp_process_init_count = tpl_total);
+        scs->total_process_init_count += (scs->mode_decision_configuration_process_init_count = clamp(
+                                              1, 1, max_mdc_proc));
+        scs->total_process_init_count += (scs->enc_dec_process_init_count = ed_total);
+        scs->total_process_init_count += (scs->entropy_coding_process_init_count = ec_total);
+        scs->total_process_init_count += (scs->dlf_process_init_count = dlf_total);
+        scs->total_process_init_count += (scs->cdef_process_init_count = cdef_total);
+        scs->total_process_init_count += (scs->rest_process_init_count = rest_total);
+#endif
     } else if (lp <= PARALLEL_LEVEL_2) {
         const uint8_t pa_processes = scs->static_config.film_grain_denoise_strength ? 16 : 1;
         scs->total_process_init_count += (scs->source_based_operations_process_init_count = 1);
@@ -2234,6 +2444,9 @@ SVT_API SvtErrorType svt_av2_enc_init(SvtComponentType* svt_enc_component) {
     * Thread Handles
     ************************************/
     if (!single_thread) {
+#if defined(SVT_RK3588_AFFINITY)
+        configure_rk3588_queues(enc_handle_ptr, scs);
+#endif
         // Resource Coordination
         SVT_CREATE_THREAD(enc_handle_ptr->resource_coordination_thread_handle,
                           svt_aom_resource_coordination_kernel,

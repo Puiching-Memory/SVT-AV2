@@ -643,9 +643,90 @@ SvtErrorType svt_aom_picture_manager_kernel_iter(void* context) {
         // can be started. Rechecking all pictures avoids a hang.
         bool restart_list = false;
         // Check all pics in the input queue and start all ready pictures.  Mark entry as null (invalid) after started.
-        for (uint32_t input_list_idx = 0; input_list_idx < enc_ctx->pic_mgr_input_pic_list_size;
-             input_list_idx          = restart_list ? 0 : input_list_idx + 1) {
+        const bool rk_pm_prio = scs->rk3588_asym_sched && !scs->enable_dec_order &&
+            !scs->enable_pic_mgr_dec_order && scs->static_config.num_views == 1;
+        for (uint32_t input_list_idx = 0;
+             rk_pm_prio ? true : (input_list_idx < enc_ctx->pic_mgr_input_pic_list_size);
+             input_list_idx = restart_list ? 0 : input_list_idx + 1) {
             restart_list = false;
+            if (rk_pm_prio) {
+                // If all child_pcs slots are busy and new demux messages (e.g. SVT_PIC_REFERENCE)
+                // are already waiting, drain them first so newly unblocked Ref frames take priority.
+                if (svt_fifo_queued_object_count(context_ptr->picture_control_set_fifo_ptr) == 0 &&
+                    svt_fifo_queued_object_count(context_ptr->picture_input_fifo_ptr) > 0) {
+                    break;
+                }
+                const bool ref_pool_plenty =
+                    svt_fifo_queued_object_count(scs->enc_ctx->reference_picture_pool_fifo_ptr) >= 4;
+                uint32_t best_idx = UINT32_MAX;
+                uint64_t best_key = UINT64_MAX;
+                for (uint32_t scan_idx = 0; scan_idx < enc_ctx->pic_mgr_input_pic_list_size; ++scan_idx) {
+                    InputQueueEntry* cand_entry = enc_ctx->pic_mgr_input_pic_list[scan_idx];
+                    if (cand_entry->input_object_ptr == NULL) {
+                        continue;
+                    }
+                    PictureParentControlSet* cand_ppcs =
+                        (PictureParentControlSet*)cand_entry->input_object_ptr->object_ptr;
+                    if (cand_ppcs->decode_order >
+                        (context_ptr->consecutive_dec_order + scs->reference_picture_buffer_init_count -
+                         cand_ppcs->av2_cm->seq_params.ref_frames)) {
+                        continue;
+                    }
+                    bool cand_ready = true;
+                    if (cand_ppcs->slice_type == B_SLICE) {
+                        const bool req_fc = cand_ppcs->av2_cm->features.cross_frame_context ==
+                            CROSS_FRAME_CONTEXT_FORWARD;
+                        for (REF_FRAME_MINUS1 ref = LAST; ref < ALT + 1 && cand_ready; ref++) {
+                            uint64_t ref_poc = cand_ppcs->is_overlay ? cand_ppcs->picture_number
+                                                                     : cand_ppcs->av1_ref_signal.ref_poc_array[ref];
+                            const uint8_t ref_view = cand_ppcs->is_overlay ? cand_ppcs->view_id
+                                                                           : cand_ppcs->av1_ref_signal.ref_view[ref];
+                            svt_block_on_mutex(enc_ctx->ref_pic_list_mutex);
+                            ref_entry  = search_ref_in_ref_queue(enc_ctx, ref_poc, ref_view);
+                            cand_ready = (ref_entry == NULL) ? false
+                                : (scs->static_config.rate_control_mode && cand_ppcs->temporal_layer_index == 0 &&
+                                   !ref_entry->feedback_arrived && !enc_ctx->terminating_sequence_flag_received)
+                                ? false
+                                : (req_fc && !ref_entry->frame_context_updated)
+                                ? false
+                                : ref_entry->reference_available;
+                            svt_release_mutex(enc_ctx->ref_pic_list_mutex);
+                        }
+                        if (cand_ready && scs->implicit_ref_ctrls.enabled) {
+                            for (int slot = 0; slot < cand_ppcs->av2_cm->seq_params.ref_frames && cand_ready; slot++) {
+                                svt_block_on_mutex(enc_ctx->ref_pic_list_mutex);
+                                ref_entry = search_ref_in_ref_queue(
+                                    enc_ctx, cand_ppcs->dpb_picture_number[slot], cand_ppcs->dpb_view[slot]);
+                                if (!ref_entry || !ref_entry->reference_available || !ref_entry->reference_object_ptr) {
+                                    cand_ready = false;
+                                }
+                                svt_release_mutex(enc_ctx->ref_pic_list_mutex);
+                            }
+                        }
+                    }
+                    if (!cand_ready) {
+                        continue;
+                    }
+                    // Priority key (smaller wins):
+                    // [bit 60]: far-ahead guard (decode_order > consecutive + 32)
+                    // [bit 56..59]: Ref frames (L0..L4) before non-ref (L5) when ref pool has headroom
+                    // [bit 0..55]: decode_order
+                    const bool     is_ref_c = svt_aom_pic_is_ref(cand_ppcs);
+                    const uint64_t far_bit  = (cand_ppcs->decode_order > context_ptr->consecutive_dec_order + 32) ? 1ULL : 0ULL;
+                    const uint64_t prio_cls = (is_ref_c && ref_pool_plenty)
+                        ? (uint64_t)(cand_ppcs->temporal_layer_index & 0x7u)
+                        : 8ULL;
+                    const uint64_t key = (far_bit << 60) | (prio_cls << 56) | (cand_ppcs->decode_order & 0x00FFFFFFFFFFFFFFULL);
+                    if (key < best_key) {
+                        best_key = key;
+                        best_idx = scan_idx;
+                    }
+                }
+                if (best_idx == UINT32_MAX) {
+                    break;
+                }
+                input_list_idx = best_idx;
+            }
             input_entry  = enc_ctx->pic_mgr_input_pic_list[input_list_idx];
 
             // If list entry invalid/unavailable, check next entry

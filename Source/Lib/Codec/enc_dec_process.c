@@ -269,7 +269,9 @@ static void reset_enc_dec(EncDecContext* ed_ctx, PictureControlSet* pcs, Sequenc
  *   threads from performing an update (A).
  ******************************************************/
 static SvtErrorType assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmentInOutIndex,
-                                            EncDecTasks* taskPtr, Fifo* srmFifoPtr, bool* continue_processing) {
+                                            EncDecTasks* taskPtr, Fifo* srmFifoPtr, Fifo* inputFifoPtr,
+                                            bool allow_little_yield, uint8_t fb_sched_class, bool mid_wavefront_a55,
+                                            bool* continue_processing) {
     bool continue_processing_flag     = false;
     *continue_processing              = false;
     uint32_t row_segment_index        = 0;
@@ -277,9 +279,12 @@ static SvtErrorType assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t
     uint32_t right_segment_index;
     uint32_t bottom_left_segment_index;
 
+    int16_t feedback_self_row  = -1;
     int16_t feedback_row_index = -1;
 
     uint32_t self_assigned = false;
+    const bool yield_to_big = allow_little_yield && inputFifoPtr->is_low_priority &&
+        svt_fifo_has_idle_high_prio(inputFifoPtr);
 
     switch (taskPtr->input_type) {
     case ENCDEC_TASKS_MDC_INPUT:
@@ -321,10 +326,16 @@ static SvtErrorType assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t
             --segmentPtr->dep_map.dependency_map[right_segment_index];
 
             if (segmentPtr->dep_map.dependency_map[right_segment_index] == 0) {
-                *segmentInOutIndex = segmentPtr->row_array[row_segment_index].current_seg_index;
-                ++segmentPtr->row_array[row_segment_index].current_seg_index;
-                self_assigned            = true;
-                continue_processing_flag = true;
+                const bool near_tail = mid_wavefront_a55 && inputFifoPtr->is_low_priority &&
+                    ((uint32_t)(segmentPtr->row_array[row_segment_index].ending_seg_index - segment_index) <= 4);
+                if (yield_to_big || near_tail) {
+                    feedback_self_row = (int16_t)row_segment_index;
+                } else {
+                    *segmentInOutIndex = segmentPtr->row_array[row_segment_index].current_seg_index;
+                    ++segmentPtr->row_array[row_segment_index].current_seg_index;
+                    self_assigned            = true;
+                    continue_processing_flag = true;
+                }
             }
 
             svt_release_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
@@ -338,7 +349,7 @@ static SvtErrorType assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t
             --segmentPtr->dep_map.dependency_map[bottom_left_segment_index];
 
             if (segmentPtr->dep_map.dependency_map[bottom_left_segment_index] == 0) {
-                if (self_assigned == true) {
+                if (self_assigned == true || yield_to_big) {
                     feedback_row_index = (int16_t)row_segment_index + 1;
                 } else {
                     *segmentInOutIndex = segmentPtr->row_array[row_segment_index + 1].current_seg_index;
@@ -347,6 +358,34 @@ static SvtErrorType assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t
                 }
             }
             svt_release_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
+        }
+
+        if (feedback_self_row >= 0) {
+            ObjectWrapper* wrapper_ptr = NULL;
+            SvtErrorType   status      = svt_get_empty_object(srmFifoPtr, &wrapper_ptr);
+            if (status != SVT_ErrorNone) {
+                return status;
+            }
+            EncDecTasks* feedback_task         = (EncDecTasks*)wrapper_ptr->object_ptr;
+            feedback_task->input_type          = ENCDEC_TASKS_ENCDEC_INPUT;
+            feedback_task->enc_dec_segment_row = feedback_self_row;
+            feedback_task->pcs_wrapper         = taskPtr->pcs_wrapper;
+            feedback_task->tile_group_index    = taskPtr->tile_group_index;
+            uint8_t cls = fb_sched_class;
+            if (mid_wavefront_a55) {
+                const uint32_t end_seg = segmentPtr->row_array[feedback_self_row].ending_seg_index;
+                const uint32_t cur_seg = segmentPtr->row_array[feedback_self_row].current_seg_index;
+                const uint32_t rem     = end_seg > cur_seg ? end_seg - cur_seg : 0u;
+                cls = ((uint32_t)feedback_self_row + 2 < segmentPtr->segment_row_count && rem >= 4)
+                    ? SVT_SCHED_ANY
+                    : SVT_SCHED_BIG_ONLY;
+            }
+            svt_object_set_sched_class(wrapper_ptr, cls);
+            status = svt_post_full_object(wrapper_ptr);
+            if (status != SVT_ErrorNone) {
+                svt_release_object(wrapper_ptr);
+                return status;
+            }
         }
 
         if (feedback_row_index > 0) {
@@ -360,6 +399,16 @@ static SvtErrorType assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t
             feedback_task->enc_dec_segment_row = feedback_row_index;
             feedback_task->pcs_wrapper         = taskPtr->pcs_wrapper;
             feedback_task->tile_group_index    = taskPtr->tile_group_index;
+            uint8_t cls = fb_sched_class;
+            if (mid_wavefront_a55) {
+                const uint32_t end_seg = segmentPtr->row_array[feedback_row_index].ending_seg_index;
+                const uint32_t cur_seg = segmentPtr->row_array[feedback_row_index].current_seg_index;
+                const uint32_t rem     = end_seg > cur_seg ? end_seg - cur_seg : 0u;
+                cls = ((uint32_t)feedback_row_index + 2 < segmentPtr->segment_row_count && rem >= 4)
+                    ? SVT_SCHED_ANY
+                    : SVT_SCHED_BIG_ONLY;
+            }
+            svt_object_set_sched_class(wrapper_ptr, cls);
             status                             = svt_post_full_object(wrapper_ptr);
             if (status != SVT_ErrorNone) {
                 svt_release_object(wrapper_ptr);
@@ -1684,6 +1733,8 @@ SvtErrorType svt_aom_mode_decision_kernel_iter(void* context) {
             }
             enc_dec_results              = (EncDecResults*)enc_dec_results_wrapper->object_ptr;
             enc_dec_results->pcs_wrapper = enc_dec_tasks->pcs_wrapper;
+            svt_object_set_big_only(enc_dec_results_wrapper,
+                                    scs->rk3588_asym_sched && svt_aom_pic_is_ref(pcs->ppcs));
 
             // Post EncDec Results
             return_error = svt_post_full_object(enc_dec_results_wrapper);
@@ -1726,12 +1777,29 @@ SvtErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                 }
             }
             // Segment-loop
+            const bool task_big_only = svt_rk3588_encdec_is_big_only(
+                scs, svt_aom_pic_is_ref(pcs->ppcs), pcs->temporal_layer_index);
+            if (scs->rk3588_asym_sched && enc_dec_tasks->input_type == ENCDEC_TASKS_MDC_INPUT &&
+                ed_ctx->mode_decision_input_fifo_ptr->is_low_priority) {
+                pcs->rk3588_a55_owned = true;
+            }
+            const uint8_t fb_sched_class = !scs->rk3588_asym_sched ? SVT_SCHED_ANY
+                : pcs->rk3588_a55_owned                            ? SVT_SCHED_LITTLE_PREF
+                : task_big_only                                    ? SVT_SCHED_BIG_ONLY
+                                                                   : SVT_SCHED_ANY;
+            const bool allow_little_yield = scs->rk3588_asym_sched;
+            const bool mid_wavefront_a55  = scs->rk3588_asym_sched && scs->rk3588_ed_mid_wavefront &&
+                svt_aom_pic_is_ref(pcs->ppcs);
             for (;;) {
                 bool         continue_processing;
                 SvtErrorType return_error = assign_enc_dec_segments(segments_ptr,
                                                                     &segment_index,
                                                                     enc_dec_tasks,
                                                                     ed_ctx->enc_dec_feedback_fifo_ptr,
+                                                                    ed_ctx->mode_decision_input_fifo_ptr,
+                                                                    allow_little_yield,
+                                                                    fb_sched_class,
+                                                                    mid_wavefront_a55,
                                                                     &continue_processing);
                 if (return_error != SVT_ErrorNone) {
                     svt_release_object(enc_dec_tasks_wrapper);
@@ -2079,6 +2147,7 @@ SvtErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                         enc_dec_re_encode_tasks_ptr->pcs_wrapper      = enc_dec_tasks->pcs_wrapper;
                         enc_dec_re_encode_tasks_ptr->input_type       = ENCDEC_TASKS_MDC_INPUT;
                         enc_dec_re_encode_tasks_ptr->tile_group_index = tile_group_idx;
+                        svt_object_set_big_only(enc_dec_re_encode_tasks_wrapper, task_big_only);
 
                         // Post the Full Results Object
                         return_error = svt_post_full_object(enc_dec_re_encode_tasks_wrapper);
@@ -2122,6 +2191,11 @@ SvtErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                     }
                     enc_dec_results              = (EncDecResults*)enc_dec_results_wrapper->object_ptr;
                     enc_dec_results->pcs_wrapper = enc_dec_tasks->pcs_wrapper;
+                    svt_object_set_sched_class(enc_dec_results_wrapper,
+                                               !scs->rk3588_asym_sched      ? SVT_SCHED_ANY
+                                                   : svt_aom_pic_is_ref(pcs->ppcs) ? SVT_SCHED_BIG_ONLY
+                                                   : pcs->rk3588_a55_owned  ? SVT_SCHED_LITTLE_PREF
+                                                                            : SVT_SCHED_ANY);
 
                     // Post EncDec Results
                     return_error = svt_post_full_object(enc_dec_results_wrapper);

@@ -991,7 +991,8 @@ SvtErrorType svt_aom_mode_decision_configuration_kernel_iter(void* context) {
             svt_av2_dlf_init_for_md(pcs);
         }
         // Post the results to the MD processes
-        uint16_t tg_count = pcs->ppcs->tile_group_cols * pcs->ppcs->tile_group_rows;
+        pcs->rk3588_a55_owned = false;
+        uint16_t tg_count     = pcs->ppcs->tile_group_cols * pcs->ppcs->tile_group_rows;
         for (uint16_t tile_group_idx = 0; tile_group_idx < tg_count; tile_group_idx++) {
             enc_dec_tasks_wrapper     = NULL;
             SvtErrorType return_error = svt_get_empty_object(context_ptr->mode_decision_configuration_output_fifo_ptr,
@@ -1005,6 +1006,9 @@ SvtErrorType svt_aom_mode_decision_configuration_kernel_iter(void* context) {
             enc_dec_tasks->pcs_wrapper      = rc_results->pcs_wrapper;
             enc_dec_tasks->input_type       = ENCDEC_TASKS_MDC_INPUT;
             enc_dec_tasks->tile_group_index = tile_group_idx;
+            svt_object_set_big_only(
+                enc_dec_tasks_wrapper,
+                svt_rk3588_encdec_is_big_only(scs, svt_aom_pic_is_ref(pcs->ppcs), pcs->temporal_layer_index));
 
             // Post the Full Results Object
             return_error = svt_post_full_object(enc_dec_tasks_wrapper);

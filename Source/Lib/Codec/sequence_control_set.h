@@ -199,6 +199,15 @@ typedef struct SequenceControlSet {
     uint32_t rest_process_init_count;
     uint32_t tpl_disp_process_init_count;
     uint32_t total_process_init_count;
+    // RK3588 4+4 big.LITTLE asymmetric scheduling plan (active when all 8 cores are available)
+    bool    rk3588_asym_sched;
+    uint8_t rk3588_encdec_big_count;
+    uint8_t rk3588_me_big_count;
+    uint8_t rk3588_dlf_big_count;
+    uint8_t rk3588_cdef_big_count;
+    uint8_t rk3588_rest_big_count;
+    uint8_t rk3588_ec_big_count;
+    bool    rk3588_ed_mid_wavefront; // true on M10+: open wide mid-wavefront of ref frames to A55 with tail guard
     int32_t  lap_rc;
     TWO_PASS twopass;
     /*!
@@ -310,6 +319,18 @@ SvtErrorType svt_aom_derive_input_resolution(ResolutionRange* input_resolution, 
 void         svt_aom_set_sb_total_count(SequenceControlSet* scs);
 SvtErrorType copy_sequence_control_set(SequenceControlSet* dst, SequenceControlSet* src);
 SvtErrorType svt_aom_scs_set_creator(Ptr* object_dbl_ptr, Ptr object_init_data_ptr);
+
+static inline bool svt_rk3588_encdec_is_big_only(const SequenceControlSet* scs, bool is_ref, uint8_t temporal_layer) {
+    if (!scs->rk3588_asym_sched) {
+        return false;
+    }
+    if (scs->rk3588_ed_mid_wavefront) {
+        // M10+: L0-L2 start on A76; wide mid-wavefront feedback rows open to A55 with tail guard.
+        return is_ref && temporal_layer <= 2;
+    }
+    // M5-M9: keep reference frames strictly on 4xA76; non-ref frames (50% of GOP) run hybrid Big+Little.
+    return is_ref;
+}
 
 #ifdef __cplusplus
 }

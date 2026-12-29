@@ -23,6 +23,11 @@ extern "C" {
      *********************************/
 #define SVT_ObjectWrapperReleasedValue ~0u
 
+// Scheduling classes for heterogeneous big.LITTLE MuxingQueues
+#define SVT_SCHED_ANY         0u
+#define SVT_SCHED_LITTLE_PREF 1u
+#define SVT_SCHED_BIG_ONLY    2u
+
 /*********************************************************************
       * Object Wrapper
       *   Provides state information for each type of object in the
@@ -53,6 +58,8 @@ typedef struct ObjectWrapper {
     // next_ptr - a pointer to a different ObjectWrapper.  Used
     //   only in the implemenation of a single-linked Fifo.
     struct ObjectWrapper* next_ptr;
+    // sched_class - SVT_SCHED_ANY / SVT_SCHED_LITTLE_PREF / SVT_SCHED_BIG_ONLY
+    uint8_t sched_class;
 #if SRM_REPORT
     uint64_t pic_number;
 #endif
@@ -89,6 +96,10 @@ typedef struct Fifo {
     // queue_ptr - pointer to MuxingQueue that the Fifo is
     //   associated with.
     struct MuxingQueue* queue_ptr;
+
+    // is_low_priority - if true, worker is queued at the tail of process_queue
+    //   (after high-priority workers) and skips big_only objects.
+    bool is_low_priority;
 } Fifo;
 
 /*********************************************************************
@@ -111,8 +122,12 @@ typedef struct MuxingQueue {
     Handle          lockout_mutex;
     CircularBuffer* object_queue;
     CircularBuffer* process_queue;
-    uint32_t        process_total_count;
-    Fifo**          process_fifo_ptr_array;
+    uint32_t                  process_total_count;
+    Fifo**                    process_fifo_ptr_array;
+    bool                      has_priority_workers;
+    bool                      has_high_priority_workers;
+    uint32_t                  idle_high_prio_count;
+    const struct MuxingQueue* big_busy_ref_queue;
 #if CONFIG_SINGLE_THREAD_KERNEL
     bool                        single_thread_mode;
     struct SvtKernelDispatcher* dispatcher;
@@ -250,6 +265,29 @@ Fifo* svt_system_resource_get_producer_fifo(const SystemResource* resource_ptr, 
      *     index to the consumer fifo
      */
 Fifo* svt_system_resource_get_consumer_fifo(const SystemResource* resource_ptr, uint32_t index);
+
+void svt_system_resource_set_consumer_low_priority(SystemResource* resource_ptr, uint32_t consumer_index,
+                                                   bool is_low_priority);
+
+void svt_system_resource_set_big_busy_ref(SystemResource* resource_ptr, const SystemResource* ref_resource_ptr);
+
+uint32_t svt_fifo_queued_object_count(Fifo* fifo_ptr);
+
+static inline void svt_object_set_sched_class(ObjectWrapper* wrapper_ptr, uint8_t sched_class) {
+    wrapper_ptr->sched_class = sched_class;
+}
+
+static inline void svt_object_set_big_only(ObjectWrapper* wrapper_ptr, bool big_only) {
+    wrapper_ptr->sched_class = big_only ? SVT_SCHED_BIG_ONLY : SVT_SCHED_ANY;
+}
+
+static inline bool svt_fifo_has_idle_high_prio(const Fifo* fifo_ptr) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&fifo_ptr->queue_ptr->idle_high_prio_count, __ATOMIC_RELAXED) > 0;
+#else
+    return fifo_ptr->queue_ptr->idle_high_prio_count > 0;
+#endif
+}
 
 /*********************************************************************
      * EbSystemResourceGetEmptyObject

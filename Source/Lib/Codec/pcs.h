@@ -242,6 +242,8 @@ typedef struct PictureControlSet {
     uint8_t            rest_segments_row_count;
     // flag to indicate whether the frame is extended for restoration search
     bool rest_extend_flag[3];
+    // RK3588: set when a Cortex-A55 worker starts EncDec of this non-ref frame
+    bool rk3588_a55_owned;
 
     // Slice Type
     SliceType slice_type;

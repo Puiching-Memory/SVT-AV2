@@ -261,6 +261,11 @@ SvtErrorType svt_aom_cdef_kernel_iter(void* context) {
                 cdef_results                = (struct CdefResults*)cdef_results_wrapper->object_ptr;
                 cdef_results->pcs_wrapper   = dlf_results->pcs_wrapper;
                 cdef_results->segment_index = segment_index;
+                svt_object_set_sched_class(cdef_results_wrapper,
+                                           !scs->rk3588_asym_sched ? SVT_SCHED_ANY
+                                               : svt_aom_pic_is_ref(ppcs) ? SVT_SCHED_BIG_ONLY
+                                               : pcs->rk3588_a55_owned    ? SVT_SCHED_LITTLE_PREF
+                                                                          : SVT_SCHED_ANY);
                 // Post Cdef Results
                 const SvtErrorType return_error = svt_post_full_object(cdef_results_wrapper);
                 if (return_error != SVT_ErrorNone) {

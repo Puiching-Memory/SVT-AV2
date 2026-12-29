@@ -170,6 +170,11 @@ SvtErrorType svt_aom_dlf_kernel_iter(void* context) {
         struct DlfResults* dlf_results = (struct DlfResults*)dlf_results_wrapper->object_ptr;
         dlf_results->pcs_wrapper       = enc_dec_results->pcs_wrapper;
         dlf_results->segment_index     = segment_index;
+        svt_object_set_sched_class(dlf_results_wrapper,
+                                   !scs->rk3588_asym_sched ? SVT_SCHED_ANY
+                                       : svt_aom_pic_is_ref(ppcs) ? SVT_SCHED_BIG_ONLY
+                                       : pcs->rk3588_a55_owned    ? SVT_SCHED_LITTLE_PREF
+                                                                  : SVT_SCHED_ANY);
         // Post DLF Results
         const SvtErrorType return_error = svt_post_full_object(dlf_results_wrapper);
         if (return_error != SVT_ErrorNone) {

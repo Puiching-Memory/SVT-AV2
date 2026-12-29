@@ -244,6 +244,87 @@ static SvtErrorType svt_muxing_queue_ctor(MuxingQueue* queue_ptr, uint32_t objec
 }
 
 /**************************************
+ * svt_circular_buffer_pop_back
+ **************************************/
+static SvtErrorType svt_circular_buffer_pop_back(CircularBuffer* bufferPtr, Ptr* object_ptr) {
+    bufferPtr->tail_index = (bufferPtr->tail_index == 0) ? bufferPtr->buffer_total_count - 1
+                                                         : bufferPtr->tail_index - 1;
+    *object_ptr                                 = bufferPtr->array_ptr[bufferPtr->tail_index];
+    bufferPtr->array_ptr[bufferPtr->tail_index] = NULL;
+    --bufferPtr->current_count;
+    return SVT_ErrorNone;
+}
+
+/**************************************
+ * svt_circular_buffer_remove_offset
+ **************************************/
+static void svt_circular_buffer_remove_offset(CircularBuffer* buffer_ptr, uint32_t offset, ObjectWrapper** out_ptr) {
+    const uint32_t cap       = buffer_ptr->buffer_total_count;
+    const uint32_t found_idx = (buffer_ptr->head_index + offset) % cap;
+    *out_ptr                 = (ObjectWrapper*)buffer_ptr->array_ptr[found_idx];
+    for (uint32_t k = offset; k > 0; --k) {
+        const uint32_t dst         = (buffer_ptr->head_index + k) % cap;
+        const uint32_t src         = (buffer_ptr->head_index + k - 1) % cap;
+        buffer_ptr->array_ptr[dst] = buffer_ptr->array_ptr[src];
+    }
+    buffer_ptr->array_ptr[buffer_ptr->head_index] = NULL;
+    buffer_ptr->head_index = (buffer_ptr->head_index + 1 == cap) ? 0 : buffer_ptr->head_index + 1;
+    --buffer_ptr->current_count;
+}
+
+/**************************************
+ * svt_circular_buffer_pop_for_high
+ * Preference: BIG_ONLY -> ANY -> LITTLE_PREF
+ **************************************/
+static void svt_circular_buffer_pop_for_high(CircularBuffer* buffer_ptr, ObjectWrapper** out_ptr) {
+    const uint32_t cap       = buffer_ptr->buffer_total_count;
+    const uint32_t cnt       = buffer_ptr->current_count;
+    uint32_t       first_any = UINT32_MAX;
+    for (uint32_t k = 0; k < cnt; ++k) {
+        const uint32_t idx = (buffer_ptr->head_index + k) % cap;
+        const uint8_t  cls = ((ObjectWrapper*)buffer_ptr->array_ptr[idx])->sched_class;
+        if (cls == SVT_SCHED_BIG_ONLY) {
+            svt_circular_buffer_remove_offset(buffer_ptr, k, out_ptr);
+            return;
+        }
+        if (cls == SVT_SCHED_ANY && first_any == UINT32_MAX) {
+            first_any = k;
+        }
+    }
+    if (first_any != UINT32_MAX) {
+        svt_circular_buffer_remove_offset(buffer_ptr, first_any, out_ptr);
+        return;
+    }
+    svt_circular_buffer_pop_front(buffer_ptr, (void**)out_ptr);
+}
+
+/**************************************
+ * svt_circular_buffer_pop_for_low
+ * Preference: LITTLE_PREF -> ANY (skips BIG_ONLY)
+ **************************************/
+static bool svt_circular_buffer_pop_for_low(CircularBuffer* buffer_ptr, ObjectWrapper** out_ptr) {
+    const uint32_t cap       = buffer_ptr->buffer_total_count;
+    const uint32_t cnt       = buffer_ptr->current_count;
+    uint32_t       first_any = UINT32_MAX;
+    for (uint32_t k = 0; k < cnt; ++k) {
+        const uint32_t idx = (buffer_ptr->head_index + k) % cap;
+        const uint8_t  cls = ((ObjectWrapper*)buffer_ptr->array_ptr[idx])->sched_class;
+        if (cls == SVT_SCHED_LITTLE_PREF) {
+            svt_circular_buffer_remove_offset(buffer_ptr, k, out_ptr);
+            return true;
+        }
+        if (cls == SVT_SCHED_ANY && first_any == UINT32_MAX) {
+            first_any = k;
+        }
+    }
+    if (first_any != UINT32_MAX) {
+        svt_circular_buffer_remove_offset(buffer_ptr, first_any, out_ptr);
+        return true;
+    }
+    return false;
+}
+
+/**************************************
  * svt_muxing_queue_assignation
  **************************************/
 static SvtErrorType svt_muxing_queue_assignation(MuxingQueue* queue_ptr) {
@@ -251,25 +332,89 @@ static SvtErrorType svt_muxing_queue_assignation(MuxingQueue* queue_ptr) {
     Fifo*          process_fifo_ptr;
     ObjectWrapper* wrapper_ptr;
 
-    // while loop
+    if (!queue_ptr->has_priority_workers) {
+        // Fast path for uniform-priority queues
+        while ((svt_circular_buffer_empty_check(queue_ptr->object_queue) == false) &&
+               (svt_circular_buffer_empty_check(queue_ptr->process_queue) == false)) {
+            svt_circular_buffer_pop_front(queue_ptr->process_queue, (void**)&process_fifo_ptr);
+            svt_circular_buffer_pop_front(queue_ptr->object_queue, (void**)&wrapper_ptr);
+            svt_block_on_mutex(process_fifo_ptr->lockout_mutex);
+            svt_fifo_push_back(process_fifo_ptr, wrapper_ptr);
+            svt_release_mutex(process_fifo_ptr->lockout_mutex);
+            svt_post_semaphore(process_fifo_ptr->counting_semaphore);
+        }
+        return return_error;
+    }
+
+    // Dynamic open-loop mode (ME / TPL): use Big A76 + Little A55 when EncDec has
+    // idle A76 cores (startup / bubbles), and strictly Little A55 when all A76
+    // cores are busy in EncDec (zero A76 preemption, zero trapped segments).
+    if (queue_ptr->big_busy_ref_queue != NULL) {
+        const MuxingQueue* ref_q = queue_ptr->big_busy_ref_queue;
+        while ((svt_circular_buffer_empty_check(queue_ptr->object_queue) == false) &&
+               (svt_circular_buffer_empty_check(queue_ptr->process_queue) == false)) {
+#if defined(__GNUC__) || defined(__clang__)
+            const bool big_has_idle = __atomic_load_n(&ref_q->idle_high_prio_count, __ATOMIC_RELAXED) > 0;
+#else
+            const bool big_has_idle = ref_q->idle_high_prio_count > 0;
+#endif
+            if (big_has_idle) {
+                svt_circular_buffer_pop_front(queue_ptr->process_queue, (void**)&process_fifo_ptr);
+            } else {
+                const CircularBuffer* pq = queue_ptr->process_queue;
+                const uint32_t back_idx  = (pq->tail_index == 0) ? pq->buffer_total_count - 1 : pq->tail_index - 1;
+                Fifo*          back_w    = (Fifo*)pq->array_ptr[back_idx];
+                if (!back_w->is_low_priority) {
+                    // Only Big workers idle, and EncDec is currently saturating A76: wait for A55 worker.
+                    break;
+                }
+                svt_circular_buffer_pop_back(queue_ptr->process_queue, (void**)&process_fifo_ptr);
+            }
+            if (!process_fifo_ptr->is_low_priority) {
+#if defined(__GNUC__) || defined(__clang__)
+                __atomic_store_n(
+                    &queue_ptr->idle_high_prio_count, queue_ptr->idle_high_prio_count - 1, __ATOMIC_RELAXED);
+#else
+                --queue_ptr->idle_high_prio_count;
+#endif
+            }
+            svt_circular_buffer_pop_front(queue_ptr->object_queue, (void**)&wrapper_ptr);
+            svt_block_on_mutex(process_fifo_ptr->lockout_mutex);
+            svt_fifo_push_back(process_fifo_ptr, wrapper_ptr);
+            svt_release_mutex(process_fifo_ptr->lockout_mutex);
+            svt_post_semaphore(process_fifo_ptr->counting_semaphore);
+        }
+        return return_error;
+    }
+
+    // Closed-loop Big-First dispatch with soft frame separation:
+    // - High-priority (A76) workers sit at front: BIG_ONLY -> ANY -> LITTLE_PREF.
+    // - Low-priority (A55) workers sit at back: LITTLE_PREF -> ANY (never BIG_ONLY).
     while ((svt_circular_buffer_empty_check(queue_ptr->object_queue) == false) &&
            (svt_circular_buffer_empty_check(queue_ptr->process_queue) == false)) {
-        // Get the next process
+        Fifo* front_worker = (Fifo*)queue_ptr->process_queue->array_ptr[queue_ptr->process_queue->head_index];
+        if (front_worker->is_low_priority && queue_ptr->has_high_priority_workers) {
+            if (!svt_circular_buffer_pop_for_low(queue_ptr->object_queue, &wrapper_ptr)) {
+                break;
+            }
+        } else if (queue_ptr->has_high_priority_workers) {
+            svt_circular_buffer_pop_for_high(queue_ptr->object_queue, &wrapper_ptr);
+        } else {
+            svt_circular_buffer_pop_front(queue_ptr->object_queue, (void**)&wrapper_ptr);
+        }
+
         svt_circular_buffer_pop_front(queue_ptr->process_queue, (void**)&process_fifo_ptr);
+        if (!process_fifo_ptr->is_low_priority) {
+#if defined(__GNUC__) || defined(__clang__)
+            __atomic_store_n(&queue_ptr->idle_high_prio_count, queue_ptr->idle_high_prio_count - 1, __ATOMIC_RELAXED);
+#else
+            --queue_ptr->idle_high_prio_count;
+#endif
+        }
 
-        // Get the next object
-        svt_circular_buffer_pop_front(queue_ptr->object_queue, (void**)&wrapper_ptr);
-
-        // Block on the Process Fifo's Mutex
         svt_block_on_mutex(process_fifo_ptr->lockout_mutex);
-
-        // Put the object on the fifo
         svt_fifo_push_back(process_fifo_ptr, wrapper_ptr);
-
-        // Release the Process Fifo's Mutex
         svt_release_mutex(process_fifo_ptr->lockout_mutex);
-
-        // Post the semaphore
         svt_post_semaphore(process_fifo_ptr->counting_semaphore);
     }
 
@@ -547,6 +692,47 @@ Fifo* svt_system_resource_get_consumer_fifo(const SystemResource* resource_ptr, 
     return svt_muxing_queue_get_fifo(resource_ptr->full_queue, index);
 }
 
+void svt_system_resource_set_consumer_low_priority(SystemResource* resource_ptr, uint32_t consumer_index,
+                                                   bool is_low_priority) {
+    if (!resource_ptr || !resource_ptr->full_queue) {
+        return;
+    }
+    MuxingQueue* fq = resource_ptr->full_queue;
+    if (consumer_index >= fq->process_total_count) {
+        return;
+    }
+    fq->process_fifo_ptr_array[consumer_index]->is_low_priority = is_low_priority;
+    bool any_low                                                = false;
+    bool any_high                                               = false;
+    for (uint32_t i = 0; i < fq->process_total_count; ++i) {
+        if (fq->process_fifo_ptr_array[i]->is_low_priority) {
+            any_low = true;
+        } else {
+            any_high = true;
+        }
+    }
+    fq->has_priority_workers      = any_low;
+    fq->has_high_priority_workers = any_high;
+}
+
+void svt_system_resource_set_big_busy_ref(SystemResource* resource_ptr, const SystemResource* ref_resource_ptr) {
+    if (!resource_ptr || !resource_ptr->full_queue || !ref_resource_ptr || !ref_resource_ptr->full_queue) {
+        return;
+    }
+    resource_ptr->full_queue->big_busy_ref_queue = ref_resource_ptr->full_queue;
+}
+
+uint32_t svt_fifo_queued_object_count(Fifo* fifo_ptr) {
+    if (!fifo_ptr || !fifo_ptr->queue_ptr) {
+        return 0;
+    }
+    MuxingQueue* q = fifo_ptr->queue_ptr;
+    svt_block_on_mutex(q->lockout_mutex);
+    const uint32_t cnt = q->object_queue->current_count;
+    svt_release_mutex(q->lockout_mutex);
+    return cnt;
+}
+
 SvtErrorType svt_shutdown_process(const SystemResource* resource_ptr) {
     //not fully constructed
     if (!resource_ptr || !resource_ptr->full_queue) {
@@ -573,14 +759,26 @@ SvtErrorType svt_shutdown_process(const SystemResource* resource_ptr) {
  *********************************************************************/
 static SvtErrorType svt_release_process(Fifo* process_fifo_ptr) {
     SvtErrorType return_error = SVT_ErrorNone;
+    MuxingQueue* queue_ptr    = process_fifo_ptr->queue_ptr;
 
-    svt_block_on_mutex(process_fifo_ptr->queue_ptr->lockout_mutex);
+    svt_block_on_mutex(queue_ptr->lockout_mutex);
 
-    svt_circular_buffer_push_front(process_fifo_ptr->queue_ptr->process_queue, process_fifo_ptr);
+    if (!queue_ptr->has_priority_workers) {
+        svt_circular_buffer_push_front(queue_ptr->process_queue, process_fifo_ptr);
+    } else if (process_fifo_ptr->is_low_priority) {
+        svt_circular_buffer_push_back(queue_ptr->process_queue, process_fifo_ptr);
+    } else {
+        svt_circular_buffer_push_front(queue_ptr->process_queue, process_fifo_ptr);
+#if defined(__GNUC__) || defined(__clang__)
+        __atomic_store_n(&queue_ptr->idle_high_prio_count, queue_ptr->idle_high_prio_count + 1, __ATOMIC_RELAXED);
+#else
+        ++queue_ptr->idle_high_prio_count;
+#endif
+    }
 
-    svt_muxing_queue_assignation(process_fifo_ptr->queue_ptr);
+    svt_muxing_queue_assignation(queue_ptr);
 
-    svt_release_mutex(process_fifo_ptr->queue_ptr->lockout_mutex);
+    svt_release_mutex(queue_ptr->lockout_mutex);
 
     return return_error;
 }
@@ -792,6 +990,7 @@ SvtErrorType svt_get_empty_object(Fifo* empty_fifo_ptr, ObjectWrapper** wrapper_
             "live_count should be 0 or SVT_ObjectWrapperReleasedValue when get");
         (*wrapper_dbl_ptr)->live_count     = 0;
         (*wrapper_dbl_ptr)->release_enable = true;
+        (*wrapper_dbl_ptr)->sched_class    = SVT_SCHED_ANY;
         return SVT_ErrorNone;
     }
 #endif
@@ -827,6 +1026,7 @@ SvtErrorType svt_get_empty_object(Fifo* empty_fifo_ptr, ObjectWrapper** wrapper_
 
     // Object release enable
     (*wrapper_dbl_ptr)->release_enable = true;
+    (*wrapper_dbl_ptr)->sched_class    = SVT_SCHED_ANY;
 
     // Release Mutex
     svt_release_mutex(empty_fifo_ptr->lockout_mutex);

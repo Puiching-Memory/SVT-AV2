@@ -107,10 +107,26 @@ build host for Stage 2.)*
 
 Linux AArch64 builds automatically detect the 4+4 Cortex-A55/A76 topology via
 scheduler CPU capacities (CPUs 0–7 present with four cores ≥ 75% peak capacity).
-Picture analysis and motion estimation run across all 8 CPUs, while serial and
-latency-sensitive stages (`InitialRC`, `SrcOps`, `TPL`, `PicMgr`, `RC`, `MDC`,
-`EncDec`, `DLF`, `CDEF`, `Rest`, `EC`, `Packetization`) run on the four
-Cortex-A76 cores. If topology detection fails or the process CPU mask is
+For random-access `<= 1080p` encodes with unrestricted 8-core affinity, the
+encoder automatically enables **8-core asymmetric big.LITTLE scheduling**:
+- Critical serial/control stages (`SrcOps`, `TPL`, `PicMgr`, `RC`, `MDC`,
+  `Packetization`) and all reference-frame filters stay pinned to the four
+  Cortex-A76 cores (`4×A76`), while light open-loop control (`ResCoord`, `PA`,
+  `PD`, `InitRC`) runs on `4×A55`.
+- `EncDec` runs as an **8-worker hybrid pool (`4×A76 + 4×A55`)** backed by a
+  **Big-First priority `MuxingQueue`** with critical-path protection
+  (`SVT_SCHED_BIG_ONLY`), soft A55 frame affinity (`SVT_SCHED_LITTLE_PREF`),
+  and lock-free **cooperative A55 wavefront yield** (`idle_high_prio_count > 0`)
+  so an A55 core never steals work from an idle A76 core or stalls a wavefront
+  tail. On heavy presets (`M5–M9`), A55 processes non-reference (`L5`, 50% of
+  GOP) frames and non-ref filters when LR/GDF are active; on fast presets
+  (`M10–M12`), wide mid-wavefront reference rows also offload to A55 with a
+  row/bottom tail guard.
+- Open-loop `ME` runs as a dynamic `4×A76 + 4×A55` pool that uses all 8 cores
+  during startup/bubbles and strictly `4×A55` whenever `EncDec` saturates
+  `4×A76`, while `PicMgr` dispatches lower-layer reference frames ahead of L5
+  non-ref frames to overlap consecutive mini-GOPs across both clusters.
+If topology detection fails, `--lp 1` is requested, or the process CPU mask is
 restricted, normal OS scheduling is preserved.
 
 For comparison builds without hand-written DotProd/CRC32 assembly, configure
@@ -182,10 +198,23 @@ with `-DSVT_AV2_DOTPROD_ASM=OFF -DENABLE_ARM_CRC32=OFF`.
        `tip_build_inter_predictors_8x8_and_bigger_lbd` (`36.5 KB -> 4.2 KB`),
        reducing L2 refills by **−3.6% (M5)** / **−4.6% (M11)** and M11 CPU cycles
        by **−1.1%** (100% bit-exact).
-3. **Pipeline concurrency**:
+3. **Pipeline concurrency & 8-core asymmetric big.LITTLE scheduling**
+   (`sys_resource_manager.h/.c`, `enc_handle.c`, `pic_manager_process.c`,
+   `enc_dec_process.c`, `md_config_process.c`, `dlf_process.c`,
+   `cdef_process.c`, `rest_process.c`, `pcs.h`, `sequence_control_set.h`):
    - Signals `frame_context_updated` early and enables opportunistic non-blocking
      `tip_first` scheduling (`pic_demux_results.h`, `rest_process.c`,
      `pic_manager_process.c`, `tip.c`).
+   - Replaces the previous 4-worker A76-only `EncDec` bottleneck (which left
+     the 4×Cortex-A55 cluster ~93% idle) with an **8-worker `4×A76 + 4×A55`
+     hybrid `EncDec` pool**, Big-First priority `MuxingQueue`, cooperative A55
+     wavefront hand-off when any A76 worker goes idle, dynamic open-loop `ME`
+     offload, Ref-First `PicMgr` dispatch with non-starving demux drain,
+     adaptive closed-loop `child_pcs` depth (`10` on M5–M9, `8` on M10–M11, `6`
+     on M12), and preset-aware thread slimming (`47 -> 39` on M8–M11,
+     `42 -> 33` on M12). Wakes `4×A55` from `0.15–0.46` up to **`1.53–2.81`
+     active cores** for **+4.1% to +10.3% zero-loss speedup** across all M5–M12
+     presets (100% bit-exact).
 4. **Unlocked native `--preset 5` .. `--preset 12` random-access ladder**
    (`svt_av2_enc.h`, `enc_handle.c`, `resource_coordination_process.c`,
    `enc_mode_config.c`):
@@ -408,6 +437,39 @@ Clean idle ARMv8 PMUv3 hardware counters (`motion_720p`):
   `2.80 -> 2.21 MPKI` (**−21.1%**).
 - **M5 (40f)**: CPU cycles `55.47G -> 54.55G` (**−1.7%**), IPC `1.748 -> 1.760`,
   `STALL_BACKEND` `35.25% -> 34.85%`, DRAM reads `1.73 -> 1.54 MPKI` (**−11.0%**).
+
+### Clean idle RK3588 benchmark: 8-Core Asymmetric big.LITTLE Scheduling (Route A)
+
+Interleaved clean idle A/B on RK3588 (`50.8–52.7 °C`, 1280×720, 100 frames,
+CRF 140) comparing Clang 18.1.3 PGO+Full-LTO before (`p2c-pgo`) and after
+8-core asymmetric scheduling (`routeA-pgo`). **All 16/16 M5–M12 bitstreams plus
+M3 adaptive-CDF, `--lp 1`, and `taskset -c 4-7` fallback checks are 100%
+byte-identical (`cmp`) and decode cleanly with `avmdec v1.0.0` (0 errors)**:
+
+| Clip & Preset | Native GCC 9.4 PGO (idle) | Clang 18 PGO `p2c` (idle) | **Clang 18 PGO `routeA` (idle)** | `routeA` vs `p2c` | `routeA` vs GCC 9.4 PGO | Threads | A76 + A55 active cores |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `motion` **M5** | 6.712 fps | 7.249 fps | **7.728 fps** | **+6.61%** | **+15.1%** | 47 → 46 | `3.19+0.24 → 3.16+1.55` |
+| `motion` **M6** | — | 8.497 fps | **9.047 fps** | **+6.47%** | — | 47 → 46 | `3.19+0.30 → 3.15+1.66` |
+| `motion` **M7** | — | 12.117 fps | **12.801 fps** | **+5.64%** | — | 47 → 46 | `3.11+0.37 → 3.09+1.71` |
+| `motion` **M8** | 16.151 fps | 17.181 fps | **18.170 fps** | **+5.76%** | **+12.5%** | 47 → 39 | `3.26+0.25 → 3.28+1.54` |
+| `motion` **M9** | — | 23.032 fps | **24.390 fps** | **+5.90%** | — | 47 → 39 | `3.40+0.30 → 3.36+1.66` |
+| `motion` **M10** | 26.054 fps | 28.598 fps | **30.848 fps** | **+7.87%** | **+18.4%** | 47 → 39 | `3.42+0.35 → 3.24+2.64` |
+| `motion` **M11** | 31.383 fps | 34.081 fps | **37.354 fps** | **+9.60%** | **+19.0%** | 47 → 39 | `3.28+0.26 → 3.23+2.61` |
+| `motion` **M12** | 35.776 fps | 42.410 fps | **44.553 fps** | **+5.05%** | **+24.5%** | 42 → 33 | `3.38+0.46 → 3.19+2.81` |
+| `detail` **M5** | 4.945 fps | 5.270 fps | **5.815 fps** | **+10.34%** | **+17.6%** | 47 → 46 | `3.35+0.15 → 3.34+1.66` |
+| `detail` **M6** | — | 6.029 fps | **6.533 fps** | **+8.36%** | — | 47 → 46 | `3.30+0.18 → 3.31+1.53` |
+| `detail` **M7** | — | 11.480 fps | **12.516 fps** | **+9.02%** | — | 47 → 46 | `3.17+0.31 → 3.18+1.91` |
+| `detail` **M8** | 14.329 fps | 15.281 fps | **16.324 fps** | **+6.83%** | **+13.9%** | 47 → 39 | `3.41+0.19 → 3.37+1.69` |
+| `detail` **M9** | — | 22.002 fps | **23.333 fps** | **+6.05%** | — | 47 → 39 | `3.38+0.34 → 3.33+1.84` |
+| `detail` **M10** | 25.130 fps | 27.540 fps | **29.415 fps** | **+6.81%** | **+17.1%** | 47 → 39 | `3.39+0.39 → 3.23+2.68` |
+| `detail` **M11** | 29.937 fps | 32.768 fps | **35.084 fps** | **+7.07%** | **+17.2%** | 47 → 39 | `3.34+0.23 → 3.21+2.57` |
+| `detail` **M12** | 35.477 fps | 40.919 fps | **42.585 fps** | **+4.07%** | **+20.0%** | 42 → 33 | `3.41+0.45 → 3.19+2.79` |
+
+With 8-core asymmetric scheduling + Clang 18 PGO+Full-LTO, `motion_720p` now
+exceeds **30 fps already at `M10`** (`30.85 fps`), **`M11` hits `37.35 / 35.08
+fps`**, **`M12` hits `44.55 / 42.59 fps`**, and **`M5` reaches `7.73 / 5.82
+fps`** (a **+15.1% to +24.5%** zero-loss cumulative speedup over native GCC 9.4
+PGO+LTO across all presets).
 
 ## Unit test verification
 

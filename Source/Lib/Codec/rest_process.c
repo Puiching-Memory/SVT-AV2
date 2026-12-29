@@ -420,6 +420,11 @@ SvtErrorType svt_aom_rest_kernel_iter(void* context) {
                 RestResults* rest_results = (RestResults*)rest_results_wrapper->object_ptr;
                 rest_results->pcs_wrapper = cdef_results->pcs_wrapper;
                 rest_results->tile_index  = tile_idx;
+                svt_object_set_sched_class(rest_results_wrapper,
+                                           !scs->rk3588_asym_sched ? SVT_SCHED_ANY
+                                               : svt_aom_pic_is_ref(ppcs) ? SVT_SCHED_BIG_ONLY
+                                               : pcs->rk3588_a55_owned    ? SVT_SCHED_LITTLE_PREF
+                                                                          : SVT_SCHED_ANY);
                 // Post Rest Results
                 const SvtErrorType return_error = svt_post_full_object(rest_results_wrapper);
                 if (return_error != SVT_ErrorNone) {
