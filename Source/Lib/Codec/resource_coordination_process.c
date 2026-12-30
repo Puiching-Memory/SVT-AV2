@@ -685,8 +685,8 @@ void av2_fill_sequence_header_defaults(SequenceHeader* p, SequenceControlSet* sc
                                                                  0);
     p->reduced_tx_part_set      = seq_txs_level ? false : true;
 #if USE_FIXED_PTX_STX
-    p->enable_ist       = 1;
-    p->enable_inter_ist = 1;
+    p->enable_ist = (!scs->allintra && !scs->static_config.rtc && scs->static_config.enc_mode >= ENC_M6) ? 0 : 1;
+    p->enable_inter_ist = (!scs->allintra && !scs->static_config.rtc && scs->static_config.enc_mode >= ENC_M5) ? 0 : 1;
 #else
     p->enable_ist       = 0;
     p->enable_inter_ist = 0;
@@ -718,9 +718,11 @@ void av2_fill_sequence_header_defaults(SequenceHeader* p, SequenceControlSet* sc
     // TCQ: enable 8-state trellis coded quantization (SVT-AV2 always uses TCQ_8ST;
     // lossless is not implemented and per-frame adaptive TCQ is not ported).
     p->enable_tcq = TCQ_8ST;
-    // M8+ turns RDOQ/TCQ off on non-ref or all pictures, and TCQ only runs with RDOQ:
-    // TCQ_8ST has no per-frame flag, so TCQ must be disabled at the sequence header for M8+.
-    if (scs->static_config.enc_mode >= ENC_M8) {
+    // Non-RTC inter keeps TCQ_8ST + RDOQ through M10 (disabling TCQ alone turns on
+    // Parity Hiding or degrades BD-rate faster than it saves time), then turns off
+    // TCQ, RDOQ and Parity Hiding cleanly together at M11+.
+    const bool ra_fast_no_tcq = !scs->allintra && !scs->static_config.rtc && scs->static_config.enc_mode >= ENC_M11;
+    if (ra_fast_no_tcq || ((scs->allintra || scs->static_config.rtc) && scs->static_config.enc_mode >= ENC_M8)) {
         p->enable_tcq = TCQ_DISABLE;
     }
     // single_picture_header_flag would also force TCQ_8ST in AVM — not needed here.
@@ -728,8 +730,9 @@ void av2_fill_sequence_header_defaults(SequenceHeader* p, SequenceControlSet* sc
     // Parity hiding and TCQ_8ST are mutually exclusive in AVM:
     //   if (enable_tcq == TCQ_DISABLE || enable_tcq >= TCQ_8ST_FR) -> PH on
     //   else (== TCQ_8ST, fixed per-frame)                         -> PH off
+    // On M11+ inter presets RDOQ is also off, so PH is left off as well.
 #if USE_AV2_PH
-    if (p->enable_tcq == TCQ_DISABLE || p->enable_tcq >= TCQ_8ST_FR) {
+    if ((p->enable_tcq == TCQ_DISABLE || p->enable_tcq >= TCQ_8ST_FR) && !ra_fast_no_tcq) {
         p->enable_parity_hiding = 1;
     } else {
         p->enable_parity_hiding = 0;

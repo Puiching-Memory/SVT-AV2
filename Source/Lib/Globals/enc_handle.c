@@ -714,9 +714,9 @@ static SvtErrorType load_default_buffer_configuration_settings(SequenceControlSe
             detect_rk3588_topology(NULL, NULL)) {
             scs->rk3588_asym_sched = true;
             // Deeper closed-loop buffer pool lets PicMgr overlap next-MG Ref frames (A76)
-            // with current-MG non-ref frames (A55); fast presets (M10+) keep 6-8 for L3 locality.
+            // with current-MG non-ref frames (A55); fast presets (M9+) keep 6-8 for L3 locality.
             child_target = (scs->static_config.enc_mode >= ENC_M12)   ? 6u
-                : (scs->static_config.enc_mode >= ENC_M10)            ? 8u
+                : (scs->static_config.enc_mode >= ENC_M9)             ? 8u
                                                                       : 10u;
         }
 #endif
@@ -851,15 +851,15 @@ static SvtErrorType load_default_buffer_configuration_settings(SequenceControlSe
         const bool has_rest =
             !((scs->static_config.enable_restoration_filtering == 0 ||
                (scs->static_config.enable_restoration_filtering == DEFAULT && !scs->allintra &&
-                !scs->static_config.rtc && scs->static_config.enc_mode >= ENC_M8)) &&
+                !scs->static_config.rtc && scs->static_config.enc_mode >= ENC_M7)) &&
               (scs->static_config.enable_gdf == 0 ||
                (scs->static_config.enable_gdf == DEFAULT && !scs->allintra && !scs->static_config.rtc &&
-                scs->static_config.enc_mode >= ENC_M8)));
+                scs->static_config.enc_mode >= ENC_M5)));
 
-        // Fast presets (M10+) have sub-ms per-SB latency on A55 so mid-wavefront ref rows
-        // can safely offload to A55 with a tail guard; heavy presets (M5-M9) restrict A55
+        // Fast presets (M9+) have sub-ms per-SB latency on A55 so mid-wavefront ref rows
+        // can safely offload to A55 with a tail guard; heavy presets (M5-M8) restrict A55
         // to non-reference frames and offload non-ref filters when LR/GDF are active.
-        scs->rk3588_ed_mid_wavefront = (scs->static_config.enc_mode >= ENC_M10);
+        scs->rk3588_ed_mid_wavefront = (scs->static_config.enc_mode >= ENC_M9);
         const bool aux_split         = has_rest;
 
         const uint32_t ed_total      = clamp(8u, 4u, max_md_proc);
@@ -880,13 +880,14 @@ static SvtErrorType load_default_buffer_configuration_settings(SequenceControlSe
         scs->rk3588_rest_big_count = (uint8_t)(has_rest ? MIN(2u, rest_total) : rest_total);
         scs->rk3588_ec_big_count   = (uint8_t)(aux_split ? MIN(2u, ec_total) : ec_total);
 
+        const uint32_t mdc_total = scs->tip_ctrls.enabled ? clamp(3u, 1u, max_mdc_proc) : 1u;
+
         scs->total_process_init_count += (scs->source_based_operations_process_init_count = 1);
         scs->total_process_init_count += (scs->picture_analysis_process_init_count = clamp(
                                               pa_processes, 1, max_pa_proc));
         scs->total_process_init_count += (scs->motion_estimation_process_init_count = me_total);
         scs->total_process_init_count += (scs->tpl_disp_process_init_count = tpl_total);
-        scs->total_process_init_count += (scs->mode_decision_configuration_process_init_count = clamp(
-                                              1, 1, max_mdc_proc));
+        scs->total_process_init_count += (scs->mode_decision_configuration_process_init_count = mdc_total);
         scs->total_process_init_count += (scs->enc_dec_process_init_count = ed_total);
         scs->total_process_init_count += (scs->entropy_coding_process_init_count = ec_total);
         scs->total_process_init_count += (scs->dlf_process_init_count = dlf_total);
@@ -3524,10 +3525,8 @@ static void derive_tf_params(SequenceControlSet* scs) {
         tf_level = 1;
     } else if (enc_mode <= ENC_M4) {
         tf_level = 2;
-    } else if (enc_mode <= ENC_M7) {
+    } else if (enc_mode <= ENC_M6) {
         tf_level = 5;
-    } else if (enc_mode <= ENC_M10) {
-        tf_level = 9;
     } else {
         tf_level = 0;
     }
@@ -4196,12 +4195,15 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
             mrp_level = 1;
         } else if (scs->static_config.enc_mode <= ENC_M4) {
             mrp_level = 2;
+        } else if (scs->static_config.encoder_bit_depth == SVT_EIGHT_BIT &&
+                   scs->static_config.pred_structure == RANDOM_ACCESS) {
+            mrp_level = 11;
         } else if (scs->static_config.enc_mode <= ENC_M7) {
             mrp_level = 6;
         } else if (scs->static_config.enc_mode <= ENC_M8) {
             mrp_level = scs->static_config.pred_structure == RANDOM_ACCESS ? 7 : 9;
         } else if (scs->static_config.enc_mode <= ENC_M9) {
-            mrp_level = scs->static_config.pred_structure == RANDOM_ACCESS ? 9 : 9;
+            mrp_level = 9;
         } else {
             if (scs->static_config.encoder_bit_depth == SVT_EIGHT_BIT) {
                 mrp_level = scs->static_config.pred_structure == RANDOM_ACCESS ? 11 : 0;
@@ -4221,16 +4223,16 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
                                            : svt_aom_get_implicit_ref_level_default(enc_mode);
     }
     set_implicit_ref_ctrls(&scs->implicit_ref_ctrls, implicit_ref_level);
-    const uint8_t tip_level = rk_ra_fast ? (enc_mode <= ENC_M6 ? svt_aom_get_tip_level(ENC_M7) : 0)
+    const uint8_t tip_level = rk_ra_fast ? (enc_mode <= ENC_M5 ? svt_aom_get_tip_level(ENC_M7) : 0)
                                          : svt_aom_get_tip_level(enc_mode);
     set_tip_ctrls(&scs->tip_ctrls, tip_level);
     const uint8_t opfl_level = rk_ra_fast
-        ? (enc_mode <= ENC_M6 ? svt_aom_get_opfl_level(ENC_M6, scs->static_config.fast_decode, scs->input_resolution)
+        ? (enc_mode <= ENC_M5 ? svt_aom_get_opfl_level(ENC_M6, scs->static_config.fast_decode, scs->input_resolution)
                               : 0)
         : svt_aom_get_opfl_level(enc_mode, scs->static_config.fast_decode, scs->input_resolution);
     set_opfl_ctrls(&scs->opfl_ctrls, opfl_level);
     const uint8_t refinemv_level = rk_ra_fast
-        ? (enc_mode <= ENC_M6 ? 2 : 0)
+        ? (enc_mode <= ENC_M5 ? 2 : 0)
         : svt_aom_get_refinemv_level(enc_mode, scs->static_config.fast_decode, scs->input_resolution);
     set_refinemv_ctrls(&scs->refinemv_ctrls, refinemv_level);
     set_mvd_sign_derive_ctrls(&scs->mvd_sign_derive_ctrls,
@@ -4448,8 +4450,7 @@ static void copy_api_from_app(SequenceControlSet* scs, SvtAv2EncConfiguration* c
             : scs->static_config.pred_structure == LOW_DELAY ? 3
             : scs->static_config.rate_control_mode == SVT_AV2_RC_MODE_VBR ||
                 scs->static_config.rate_control_mode == SVT_AV2_RC_MODE_CBR ||
-                (input_resolution >= INPUT_SIZE_1080p_RANGE && scs->static_config.enc_mode >= ENC_M8) ||
-                !(scs->static_config.enc_mode <= ENC_M8) || input_resolution >= INPUT_SIZE_8K_RANGE
+                input_resolution >= INPUT_SIZE_8K_RANGE
             ? 4
             : 5;
     }

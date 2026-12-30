@@ -224,9 +224,7 @@ uint8_t svt_aom_get_tpl_group_level(uint8_t tpl, int8_t enc_mode, uint8_t sc_cla
         tpl_group_level = 1;
     } else if (enc_mode <= ENC_M4) {
         tpl_group_level = sc_class1 ? 2 : 1;
-    } else if (enc_mode <= ENC_M6) {
-        tpl_group_level = 2;
-    } else if (enc_mode <= ENC_M8) {
+    } else if (enc_mode <= ENC_M7) {
         tpl_group_level = 3;
     } else {
         tpl_group_level = 4;
@@ -258,7 +256,7 @@ uint8_t svt_aom_set_tpl_group(PictureParentControlSet* pcs, uint8_t tpl_group_le
     case 3:
         tpl_ctrls->enable            = 1;
         tpl_ctrls->reduced_tpl_group = (pcs == NULL) ? -1 : pcs->hierarchical_levels == 5 ? 4 : 3;
-        tpl_ctrls->synth_blk_size    = 16;
+        tpl_ctrls->synth_blk_size    = AOMMIN(source_width, source_height) >= 720 ? 32 : 16;
         break;
     case 4:
         tpl_ctrls->enable            = 1;
@@ -350,10 +348,8 @@ static uint8_t get_tpl_params_level(int8_t enc_mode, uint8_t is_base, uint8_t te
         tpl_params_level = sc_class1 ? 3 : 2;
     } else if (enc_mode <= ENC_M3) {
         tpl_params_level = 3;
-    } else if (enc_mode <= ENC_M6) {
+    } else if (enc_mode <= ENC_M4) {
         tpl_params_level = is_base ? 3 : temporal_layer_index >= 4 ? 5 : 6;
-    } else if (enc_mode <= ENC_M7) {
-        tpl_params_level = 4;
     } else {
         tpl_params_level = 5;
     }

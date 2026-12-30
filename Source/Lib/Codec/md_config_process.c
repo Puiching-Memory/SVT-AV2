@@ -812,7 +812,8 @@ SvtErrorType svt_aom_mode_decision_configuration_kernel_iter(void* context) {
         pcs->coeff_lvl = INVALID_LVL;
         if (scs->allintra) {
             derive_intra_coeff_level(pcs);
-        } else if (!scs->static_config.rtc && pcs->slice_type != I_SLICE) {
+        } else if (!scs->static_config.rtc && pcs->slice_type != I_SLICE && pcs->enc_mode <= ENC_M4) {
+            // Inter coeff_lvl is only consumed at <= M4; skip the full-frame noise scan on M5+.
             derive_inter_coeff_level(pcs);
         }
         // -------

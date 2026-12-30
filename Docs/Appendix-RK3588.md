@@ -118,9 +118,11 @@ encoder automatically enables **8-core asymmetric big.LITTLE scheduling**:
   (`SVT_SCHED_BIG_ONLY`), soft A55 frame affinity (`SVT_SCHED_LITTLE_PREF`),
   and lock-free **cooperative A55 wavefront yield** (`idle_high_prio_count > 0`)
   so an A55 core never steals work from an idle A76 core or stalls a wavefront
-  tail. On heavy presets (`M5–M9`), A55 processes non-reference (`L5`, 50% of
-  GOP) frames and non-ref filters when LR/GDF are active; on fast presets
-  (`M10–M12`), wide mid-wavefront reference rows also offload to A55 with a
+  tail. On heavy presets (`M5–M8`), A55 processes non-reference (`L5`, 50% of
+  GOP) frames and non-ref filters when LR is active (`M5–M6`), while `MDC`
+  scales to `3` A76 workers whenever `TIP` is enabled (`M5`) so `TIP` frame
+  construction never bottlenecks the closed loop; on real-time presets
+  (`M9–M12`), wide mid-wavefront reference rows also offload to A55 with a
   row/bottom tail guard.
 - Open-loop `ME` runs as a dynamic `4×A76 + 4×A55` pool that uses all 8 cores
   during startup/bubbles and strictly `4×A55` whenever `EncDec` saturates
@@ -233,28 +235,63 @@ with `-DSVT_AV2_DOTPROD_ASM=OFF -DENABLE_ARM_CRC32=OFF`.
      `42 -> 33` on M12). Wakes `4×A55` from `0.15–0.46` up to **`1.53–2.81`
      active cores** for **+4.1% to +10.3% zero-loss speedup** across all M5–M12
      presets (100% bit-exact).
-4. **Unlocked native `--preset 5` .. `--preset 12` random-access ladder**
-   (`svt_av2_enc.h`, `enc_handle.c`, `resource_coordination_process.c`,
-   `enc_mode_config.c`):
-   - Preserves `--preset 5` 100% bit-exact (64×64 SBs, 5-ref limit, tightened
-     temporal-layer search windows and subpel refinement, faster TF/TIP).
-   - Unlocks `--preset 6` through `--preset 12` natively (no custom switches)
-     with Pareto-ordered tool pruning and sequence-header-consistent TCQ
-     disabling (`TCQ_DISABLE` + parity hiding at M8+, matching `avmdec v1.0.0`):
-     - `M6`: `wn=10`, `part=8`, disables DIP/FSC/FlexMV/CCTX/AvgCDF/RefMVBank.
-     - `M7`: disables TIP, OPFL, RefineMV, WM, and IFS (`EIGHTTAP_REGULAR`),
-       while keeping rect partitions (`part=8`), base-only Wiener/GDF/CCSO, CfL,
-       CDEF, and TCQ/RDOQ.
-     - `M8`: disables WienerNS, GDF, CCSO, MRLS, and TCQ (`TCQ_DISABLE`);
-       `rdoq=is_ref`, `txt=6`, `tf=9`, `mrp=7`, keeps `part=8` and CfL.
-     - `M9`: square-only partitions (`part=0`), `mrp=9`, disables 8×8 ME and PME.
-     - `M10`: `mrp=11` (2 refs), `rdoq=is_base`, `cdef=is_base`, `dlf=non-top`,
-       PD0 depth replay on highest disposable layer, keeps CfL & MFMV.
-     - `M11`: disables TF, CfL, MFMV, HME L1, and 4×4 blocks on non-base;
-       keeps `rdoq=is_base`, `cdef=is_base`, `txt=is_base?6:0`.
-     - `M12`: disables TPL and CDEF (sequence + frame), `rdoq=is_islice`,
-       `dlf=is_base`, `me_sa=8×1`, disallows `<16×16` on highest disposable
-       layer, while retaining half-pel ME and `EIGHTTAP_REGULAR`.
+4. **Pareto-rearchitected native `--preset 5` .. `--preset 12` random-access
+   ladder (Route B)** (`enc_handle.c`, `resource_coordination_process.c`,
+   `initial_rc_process.c`, `md_config_process.c`, `enc_mode_config.c`):
+   - Eliminates six major RD cliffs in the legacy M5–M12 preset tables (no
+     extra CLI flags or environment variables):
+     1. **Closed-loop PD0 pruning instead of open-loop ME depth removal**:
+        replaces aggressive `pic_depth_removal_level` (`8/15` on old M5,
+        `11..15` on old M6–M12) with `drem=0` on M5–M6, `6/8` on M7–M9,
+        `10/12` on M10–M11, and `14/15` on M12, paired with PD0 depth replay
+        (`depth_refinement_level=13` on M5, `0` on M6–M12).
+     2. **Full 5-level mini-GOP (`hierarchical_levels=5`) across all RA CRF
+        presets M5–M12** (fixes the legacy M9+ drop to 4 levels that cost
+        +6.4% Avg / +12.9% surveillance BD-rate for ~1% speed).
+     3. **Clean TCQ/RDOQ/Parity-Hiding boundary**: keeps `TCQ_8ST + RDOQ` on
+        all frames through **M10**, then switches cleanly to `TCQ_DISABLE` +
+        `RDOQ=0` + `enable_parity_hiding=0` at **M11–M12** (avoiding the
+        negative-ROI Parity Hiding trap that degraded old M8–M10).
+     4. **Sequence-level IST pruning & `DIAMOND` MV search fix**: disables
+        `enable_inter_ist` at M5+ and `enable_ist` at M6+ (6.5× ROI), and
+        extends `av2_cm->fast_mv_search` (`DIAMOND`) across M6–M12 (fixing
+        the upstream fallback to slower `NSTEP`).
+     5. **Clean square-only `case 0` partitions & preserved cheap wins**:
+        restores `reuse_prev_partition=1`, `pd0_leaf_zero_res=1`,
+        `skip_breakout_split=1`, `dist_exit_th=300` on `set_partition_ctrls
+        case 0`, keeps `max_can_count >= 576`, `cdef_recon_level=0`,
+        `avg_cdf=1`, `refmvbank=1` (through M10), `me_static_b64_th=4096`
+        (M5+), and skips the dead `derive_inter_coeff_level()` full-frame
+        Sobel/Laplacian noise scan in `MDC` on M5+.
+     6. **High-ROI tool shedding from M5 upward**: `mrp=11` (2+2 refs on
+        8-bit RA), 32×32 TPL synth blocks (`tpl_params=5`), `pd0_subpel=0`,
+        `skip_intra` on disposable frames, `txt_level=6` with
+        `eob_adapt_skip_tx_search=0`, and disabling low-ROI tools (`WM`,
+        `MRLS`, `GDF`, `CCSO`, `FSC`, `IFS`/`EIGHTTAP_REGULAR`) from M5+.
+   - Resulting monotonic 8-tier progression (all 32/32 streams verified with
+     `avmdec v1.0.0`):
+     - `M5`: flagship quality (`-1.05%` Avg Y BD-rate **better** than old M5
+       while **+35% faster**); retains TIP (with 3×A76 `MDC` workers), OPFL,
+       RefineMV, TF=5, WienerNS=7, IST, DIP, base CCTX, PME, `dr=13`, `drem=0`.
+     - `M6`: disables TIP/OPFL/RefineMV/IST/DIP/CCTX/PME and switches to
+       `dr=0`, `part=8`, base-only WienerNS (`wn=10`), retaining TF=5, CfL=1,
+       CDEF=2/5, 8×8 ME, `drem=0`.
+     - `M7`: disables WienerNS, TF, 8×8 ME, and `<8×8` blocks on non-base;
+       `cfl=5`, `cdef=!top?7:0`, `txt=base?6:0`, `subpel=4/5/6`, `drem=6/8`.
+     - `M8`: disables MFMV, TXT, and `<16×16` on L5; `part=8` on base anchors
+       only (`0` square-only on non-base), `nic_m0` on non-base, `dlf=!top?4:0`,
+       `tpl_group=4`.
+     - `M9`: square-only partitions (`part=0`) on all frames, `nic=11`,
+       `approx_inter_rate=1`, `rate_est=3`, `tx_shortcut=1/2`, `mds0=I?1:2`,
+       `rk3588_ed_mid_wavefront=1`, retaining `md_me_refinement=3`, HME L1,
+       `cfl=5`, `drem=6/8`, and `TCQ_8ST + RDOQ` (~30 fps real-time).
+     - `M10`: disables CfL, `md_me_refinement`, and HME L1; `drem=10/12`,
+       tight ME/HME search windows, still keeping `TCQ_8ST + RDOQ` and
+       `cdef=!top?7:0` (34–35.5 fps real-time, −35% BD-rate vs old M10).
+     - `M11`: disables `TCQ + RDOQ + Parity Hiding` cleanly together,
+       `cdef=base?7:0`, `nic_m0` on all inter, `subpel=6`, `rate_est=4`.
+     - `M12`: disables TPL and CDEF, `dlf=base?4:0`, `me_sa=8×1`, `drem=14/15`
+       (47.5–48.4 fps motion/detail, 90 fps surveillance).
 
 ## Hand-written AArch64 assembly kernels (100% bit-exact)
 
@@ -522,6 +559,45 @@ Both `motion_720p` (**`32.03 fps`**) and `detail_720p` (**`31.04 fps`**) now
 clear **30 fps real-time already at `M10`**, `M8` approaches **20 fps**
 (`19.56 / 17.46 fps`), `M5` reaches **`8.00 / 5.90 fps`**, and kernel `sys`
 time drops by **−50% to −63%** on M5–M10 (`DLF_Big` `sys` `0.67s -> 0.01s`).
+
+### Clean idle RK3588 benchmark: Dynamic Pruning & Pareto Preset Re-Architecture (Route B)
+
+Interleaved clean idle A/B on RK3588 (`56.4–61.9 °C`, 1280×720, 100 frames,
+CRF 140) comparing Clang 18.1.3 PGO+Full-LTO before (`routeD-pgo`) and after
+Route B (`routeB-pgo`), paired with 3-clip × 4-CRF (120/140/160/180, 65 frames)
+BD-rate vs Old M5 across `motion_720p`, `detail_720p`, and `surv_720p`. **All
+32/32 streams (all 8 presets `M5`–`M12` × 3 720p clips + non-16-aligned
+`640×360` edge clip) decode with 0 errors and exact displayed frame counts on
+official `avmdec v1.0.0`**:
+
+| Preset | Old RK3588 (`mot / det / surv` FPS) | **New RK3588 (`mot / det / surv` FPS)** | Speed Gain (`mot / det / surv`) | Old Avg Y / YUV BD-rate | **New Avg Y / YUV BD-rate** | Per-Clip New Y BD-rate (`mot / det / surv`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **M5** | `8.02 / 5.87 / 13.72` | **`10.82 / 7.94 / 18.71`** | **+35.0% / +35.3% / +36.4%** | `0.00% / 0.00%` | **`−1.05% / −0.16%`** | `+2.24% / −2.00% / −3.40%` |
+| **M6** | `9.35 / 6.76 / 16.62` | **`13.56 / 12.31 / 26.67`** | **+45.0% / +82.1% / +60.5%** | `+4.38% / +4.39%` | **`+8.89% / +10.11%`** | `+16.47% / +11.36% / −1.16%` |
+| **M7** | `13.39 / 13.08 / 27.63` | **`20.32 / 17.52 / 41.64`** | **+51.8% / +34.0% / +50.7%** | `+19.46% / +19.89%` | **`+17.07% / +21.36%`** | `+23.80% / +24.64% / +2.76%` |
+| **M8** | `19.42 / 17.34 / 38.34` | **`27.00 / 25.62 / 58.55`** | **+39.1% / +47.8% / +52.7%** | `+34.14% / +33.44%` | **`+32.69% / +37.87%`** | `+43.41% / +44.57% / +10.10%` |
+| **M9** | `26.19 / 24.90 / 50.84` | **`30.72 / 29.24 / 67.76`** | **+17.3% / +17.4% / +33.3%** | `+61.91% / +60.01%` | **`+38.94% / +44.88%`** | `+49.28% / +54.94% / +12.60%` |
+| **M10** | `32.35 / 30.04 / 60.19` | **`35.50 / 34.23 / 72.71`** | **+9.8% / +13.9% / +20.8%** | `+85.55% / +83.87%` | **`+50.58% / +57.56%`** | `+62.45% / +75.00% / +14.30%` |
+| **M11** | `39.28 / 36.66 / 70.64` | **`41.12 / 39.58 / 76.85`** | **+4.7% / +8.0% / +8.8%** | `+102.89% / +106.42%` | **`+77.95% / +84.58%`** | `+100.12% / +106.86% / +26.89%` |
+| **M12** | `45.40 / 43.36 / 87.56` | **`48.41 / 47.54 / 90.03`** | **+6.6% / +9.7% / +2.8%** | `+137.20% / +141.88%` | **`+123.20% / +130.13%`** | `+153.53% / +168.39% / +47.68%` |
+
+Key Pareto shifts achieved on real RK3588 hardware:
+- **Flagship quality (`M5`)**: **`+35%` faster** (`10.82 / 7.94 / 18.71 fps`,
+  exceeding old `M6` on all three clips) while simultaneously **improving**
+  compression efficiency by **`−1.05%` Avg Y / `−0.16%` Avg YUV BD-rate**
+  relative to old `M5`.
+- **Mid-range (`M6–M8`)**: `M6` matches old `M7` speed at less than half its
+  BD-rate (`+8.89%` vs `+19.46%`); `M7` (`20.32 / 17.52 / 41.64 fps`) matches
+  old `M8` speed at better than old `M7` quality; `M8` (`27.00 / 25.62 / 58.55
+  fps`) exceeds old `M9` speed at better than old `M8` quality.
+- **30+ fps real-time tiers (`M9–M10`)**: `M9` reaches **~30 fps**
+  (`30.72 / 29.24 / 67.76 fps`) at **`+38.94%` Avg Y BD-rate** (`−23.0%` vs
+  old `M9`, `−46.6%` vs old `M10`'s 30 fps tier), while `M10` clears
+  **`35.50 / 34.23 / 72.71 fps`** at **`+50.58%` Avg Y** (`−35.0%` Avg,
+  `−39.9%` on `detail`, `−43.4%` on `surv` vs old `M10`).
+- **Ultra-fast tiers (`M11–M12`)**: `M11` (`41.12 / 39.58 / 76.85 fps`) cuts
+  BD-rate by **`−24.9%`** (beating old `M10`'s BD-rate at 40+ fps), and `M12`
+  reaches **`48.41 / 47.54 / 90.03 fps`** with **`−14.0%`** better BD-rate.
 
 ## Unit test verification
 
