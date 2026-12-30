@@ -252,9 +252,35 @@ static void lr_load_plane(uint16_t* dst, int stride, int height, PictureBufferDe
     }
 }
 
+// Zero only the four-sided padding regions that lr_load_plane() does not overwrite.
+static void lr_zero_shadow_pad(uint16_t* base, int stride, int height, int load_w) {
+    memset(base, 0, sizeof(uint16_t) * (size_t)stride * LR_SHADOW_PAD);
+    memset(&base[(size_t)(LR_SHADOW_PAD + height) * stride], 0, sizeof(uint16_t) * (size_t)stride * LR_SHADOW_PAD);
+    const int    right_start = LR_SHADOW_PAD + load_w;
+    const size_t left_bytes  = sizeof(uint16_t) * LR_SHADOW_PAD;
+    const size_t right_bytes = right_start < stride ? sizeof(uint16_t) * (size_t)(stride - right_start) : 0;
+    for (int r = 0; r < height; r++) {
+        uint16_t* row = &base[(size_t)(LR_SHADOW_PAD + r) * stride];
+        memset(row, 0, left_bytes);
+        if (right_bytes) {
+            memset(row + right_start, 0, right_bytes);
+        }
+    }
+}
+
+static bool lr_ensure_shadow(uint16_t** buf, size_t* cap, size_t sz) {
+    if (*cap < sz) {
+        SVT_FREE(*buf);
+        SVT_CALLOC_NO_CHECK(*buf, 1, sz);
+        *cap = sz;
+        return true; // freshly calloc'd (already zeroed)
+    }
+    return false;
+}
+
 // Build the per-picture 16-bit shadows of the POST-CDEF recon (to filter) and the source
-// (reference for the search). Called before search+apply, freed after.
-void svt_aom_lr_build_shadows(SequenceControlSet* scs, PictureControlSet* pcs) {
+// (reference for the search), backed by persistent per-thread LrShadowBufs.
+void svt_aom_lr_build_shadows(SequenceControlSet* scs, PictureControlSet* pcs, LrShadowBufs* pool, bool luma_only) {
     PictureParentControlSet* ppcs     = pcs->ppcs;
     AV2_COMMON*              av2cm    = ppcs->av2_cm;
     bool                     is_16bit = scs->static_config.encoder_bit_depth > SVT_EIGHT_BIT;
@@ -263,25 +289,57 @@ void svt_aom_lr_build_shadows(SequenceControlSet* scs, PictureControlSet* pcs) {
     svt_aom_get_recon_pic(pcs, &recon_pic, is_16bit);
     PictureBufferDesc* input_pic = is_16bit ? pcs->input_frame16bit : ppcs->enhanced_pic;
 
-    const int num_planes = av2_num_planes(av2cm);
+    const int num_planes = luma_only ? 1 : av2_num_planes(av2cm);
     const int mi_cols    = av2cm->mi_params.mi_cols;
     const int mi_rows    = av2cm->mi_params.mi_rows;
     for (int pli = 0; pli < num_planes; pli++) {
         int stride, height;
         lr_plane_dims(av2cm, pli, mi_cols, mi_rows, &stride, &height);
-        const size_t sz = sizeof(uint16_t) * (size_t)stride * (LR_SHADOW_PAD + height + LR_SHADOW_PAD);
-        SVT_CALLOC_NO_CHECK(pcs->lr_shadow_recon[pli], 1, sz);
-        SVT_CALLOC_NO_CHECK(pcs->lr_shadow_src[pli], 1, sz);
+        const size_t sz         = sizeof(uint16_t) * (size_t)stride * (LR_SHADOW_PAD + height + LR_SHADOW_PAD);
+        const int    rec_load_w = AOMMIN(stride, recon_pic->stride[pli]);
+        const int    src_load_w = AOMMIN(stride, input_pic->stride[pli]);
+
+        if (!lr_ensure_shadow(&pool->recon[pli], &pool->recon_cap[pli], sz)) {
+            lr_zero_shadow_pad(pool->recon[pli], stride, height, rec_load_w);
+        }
+        pcs->lr_shadow_recon[pli] = pool->recon[pli];
         lr_load_plane(LR_SHADOW_ORIGIN(pcs->lr_shadow_recon[pli], stride), stride, height, recon_pic, pli, is_16bit);
+
+        const bool src_resized = lr_ensure_shadow(&pool->src[pli], &pool->src_cap[pli], sz);
+        if (!src_resized &&
+            (pool->src_stride[pli] != stride || pool->src_height[pli] != height ||
+             pool->src_load_w[pli] != src_load_w)) {
+            lr_zero_shadow_pad(pool->src[pli], stride, height, src_load_w);
+        }
+        pool->src_stride[pli]   = stride;
+        pool->src_height[pli]   = height;
+        pool->src_load_w[pli]   = src_load_w;
+        pcs->lr_shadow_src[pli] = pool->src[pli];
         lr_load_plane(LR_SHADOW_ORIGIN(pcs->lr_shadow_src[pli], stride), stride, height, input_pic, pli, is_16bit);
+    }
+    for (int pli = num_planes; pli < 3; pli++) {
+        pcs->lr_shadow_recon[pli] = NULL;
+        pcs->lr_shadow_src[pli]   = NULL;
     }
 }
 
-// Free the per-picture 16-bit shadow buffers.
-void svt_aom_lr_free_shadows(PictureControlSet* pcs) {
+// Detach the persistent shadow pointers from the PCS without freeing backing storage.
+void svt_aom_lr_release_shadows(PictureControlSet* pcs) {
     for (int pli = 0; pli < 3; pli++) {
-        SVT_FREE(pcs->lr_shadow_recon[pli]);
-        SVT_FREE(pcs->lr_shadow_src[pli]);
+        pcs->lr_shadow_recon[pli] = NULL;
+        pcs->lr_shadow_src[pli]   = NULL;
+    }
+}
+
+void svt_aom_lr_shadow_pool_free(LrShadowBufs* pool) {
+    for (int pli = 0; pli < 3; pli++) {
+        SVT_FREE(pool->recon[pli]);
+        SVT_FREE(pool->src[pli]);
+        pool->recon_cap[pli]  = 0;
+        pool->src_cap[pli]    = 0;
+        pool->src_stride[pli] = 0;
+        pool->src_height[pli] = 0;
+        pool->src_load_w[pli] = 0;
     }
 }
 

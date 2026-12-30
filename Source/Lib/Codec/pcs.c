@@ -24,6 +24,7 @@
 #include "avm_compat/avm_scale/yv12config.h"
 #include "svt_malloc.h"
 #include "enc_ccso.h"
+#include "enc_cdef.h"
 
 void svt_aom_set_tile_info(PictureParentControlSet* pcs);
 
@@ -120,6 +121,7 @@ static void picture_control_set_dctor(Ptr p) {
     uint8_t            depth;
     av2_hash_table_destroy(&obj->intrabc_hash_info.intrabc_hash_table);
     svt_aom_ccso_free_pcs_buffers(obj);
+    svt_aom_cdef_free_shadows(obj);
     SVT_FREE(obj->tpl_mvs);
     SVT_FREE(obj->tpl_mvs_rows);
     for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {

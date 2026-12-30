@@ -179,6 +179,18 @@ static inline uint8x8_t convolve8_8_x(uint8x16_t samples, const int8x8_t filter,
     return vqrshrun_n_s16(sum_s16, FILTER_BITS - 1);
 }
 
+extern void svt_convolve_x_sr_6tap_fastpath_asm(const uint8_t* src, ptrdiff_t src_stride, uint8_t* dst,
+                                                ptrdiff_t dst_stride, int w, int h, const int16_t* x_filter_ptr);
+extern void svt_convolve_x_sr_8tap_dotprod_asm(const uint8_t* src, ptrdiff_t src_stride, uint8_t* dst,
+                                               ptrdiff_t dst_stride, int w, int h, const int16_t* x_filter_ptr,
+                                               const uint8_t* perm_tbl);
+
+static inline bool is_regular_6tap_x(const int16_t* x_filter_ptr) {
+    static const int8_t kRegularSignMask6Tap[8] = {0, 1, -1, 1, 1, -1, 1, 0};
+    const int8x8_t      xf                      = vmul_s8(vmovn_s16(vld1q_s16(x_filter_ptr)), vld1_s8(kRegularSignMask6Tap));
+    return (vget_lane_u64(vreinterpret_u64_s8(xf), 0) & 0x8080808080808080ULL) == 0;
+}
+
 void svt_av2_convolve_x_sr_neon_dotprod(const uint8_t* src, int32_t src_stride, uint8_t* dst, int32_t dst_stride,
                                         int32_t w, int32_t h, const SV1_InterpFilterParams* filter_params_x,
                                         const SV1_InterpFilterParams* filter_params_y, const int32_t subpel_x_qn,
@@ -212,6 +224,15 @@ void svt_av2_convolve_x_sr_neon_dotprod(const uint8_t* src, int32_t src_stride, 
 
     if (filter_taps <= 4) {
         convolve_x_sr_4tap_neon_dotprod(src + 2, src_stride, dst, dst_stride, w, h, x_filter_ptr);
+        return;
+    }
+
+    if (w == 8 || (w >= 16 && (w & 15) == 0)) {
+        if (filter_taps == 6 && is_regular_6tap_x(x_filter_ptr)) {
+            svt_convolve_x_sr_6tap_fastpath_asm(src, src_stride, dst, dst_stride, w, h, x_filter_ptr);
+            return;
+        }
+        svt_convolve_x_sr_8tap_dotprod_asm(src, src_stride, dst, dst_stride, w, h, x_filter_ptr, svt_kDotProdPermuteTbl);
         return;
     }
 

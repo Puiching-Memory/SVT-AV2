@@ -172,4 +172,159 @@ svt_ext_all_sad_calculation_8x8_16x16_neon_dotprod:
     ret
     .size svt_ext_all_sad_calculation_8x8_16x16_neon_dotprod, .-svt_ext_all_sad_calculation_8x8_16x16_neon_dotprod
 
+// ============================================================================
+// 8-way sliding DotProd SAD core macro for a 16-byte chunk (v0=src, v1=ref0, v2=ref1)
+// Accumulates into v16..v23 using v7={1}. Clobbers v3..v6.
+// ============================================================================
+.macro SAD16_8WAY
+    uabd    v3.16b, v0.16b, v1.16b
+    ext     v4.16b, v1.16b, v2.16b, #1
+    ext     v5.16b, v1.16b, v2.16b, #2
+    ext     v6.16b, v1.16b, v2.16b, #3
+    udot    v16.4s, v3.16b, v7.16b
+    uabd    v4.16b, v0.16b, v4.16b
+    uabd    v5.16b, v0.16b, v5.16b
+    uabd    v6.16b, v0.16b, v6.16b
+    udot    v17.4s, v4.16b, v7.16b
+    ext     v3.16b, v1.16b, v2.16b, #4
+    udot    v18.4s, v5.16b, v7.16b
+    ext     v4.16b, v1.16b, v2.16b, #5
+    udot    v19.4s, v6.16b, v7.16b
+    ext     v5.16b, v1.16b, v2.16b, #6
+    ext     v6.16b, v1.16b, v2.16b, #7
+    uabd    v3.16b, v0.16b, v3.16b
+    uabd    v4.16b, v0.16b, v4.16b
+    uabd    v5.16b, v0.16b, v5.16b
+    uabd    v6.16b, v0.16b, v6.16b
+    udot    v20.4s, v3.16b, v7.16b
+    udot    v21.4s, v4.16b, v7.16b
+    udot    v22.4s, v5.16b, v7.16b
+    udot    v23.4s, v6.16b, v7.16b
+.endm
+
+// void svt_sad16xhx8d_dotprod_asm(
+//     const uint8_t* src, uint32_t src_stride, const uint8_t* ref,
+//     uint32_t ref_stride, uint32_t h, uint32_t out[8])
+// Computes 8 adjacent horizontal SADs in a single pass (halving src & ref loads).
+    .p2align 5
+    .global svt_sad16xhx8d_dotprod_asm
+    .hidden svt_sad16xhx8d_dotprod_asm
+    .type svt_sad16xhx8d_dotprod_asm, %function
+svt_sad16xhx8d_dotprod_asm:
+    movi    v7.16b, #1
+    .irp reg,16,17,18,19,20,21,22,23
+        movi v\reg\().4s, #0
+    .endr
+    .p2align 4
+.Lsad16x8_row:
+    ldr     q0, [x0]
+    ldr     q1, [x2]
+    ldr     q2, [x2, #16]
+    add     x0, x0, w1, uxtw
+    add     x2, x2, w3, uxtw
+    SAD16_8WAY
+    subs    w4, w4, #1
+    b.ne    .Lsad16x8_row
+
+    addp    v0.4s, v16.4s, v17.4s
+    addp    v1.4s, v18.4s, v19.4s
+    addp    v2.4s, v20.4s, v21.4s
+    addp    v3.4s, v22.4s, v23.4s
+    addp    v0.4s, v0.4s, v1.4s
+    addp    v2.4s, v2.4s, v3.4s
+    stp     q0, q2, [x5]
+    ret
+    .size svt_sad16xhx8d_dotprod_asm, .-svt_sad16xhx8d_dotprod_asm
+
+// void svt_sadwxhx8d_dotprod_asm(
+//     const uint8_t* src, uint32_t src_stride, const uint8_t* ref,
+//     uint32_t ref_stride, uint32_t w, uint32_t h, uint32_t out[8])
+// w is a positive multiple of 16 (32, 48, 64). Halves src & ref memory traffic.
+    .p2align 5
+    .global svt_sadwxhx8d_dotprod_asm
+    .hidden svt_sadwxhx8d_dotprod_asm
+    .type svt_sadwxhx8d_dotprod_asm, %function
+svt_sadwxhx8d_dotprod_asm:
+    movi    v7.16b, #1
+    .irp reg,16,17,18,19,20,21,22,23
+        movi v\reg\().4s, #0
+    .endr
+    .p2align 4
+.Lsadwx8_row:
+    mov     x7, x0
+    mov     x8, x2
+    mov     w9, w4
+    ldr     q1, [x8]
+.Lsadwx8_col:
+    ldr     q0, [x7], #16
+    ldr     q2, [x8, #16]
+    add     x8, x8, #16
+    SAD16_8WAY
+    mov     v1.16b, v2.16b
+    subs    w9, w9, #16
+    b.ne    .Lsadwx8_col
+    add     x0, x0, w1, uxtw
+    add     x2, x2, w3, uxtw
+    subs    w5, w5, #1
+    b.ne    .Lsadwx8_row
+
+    addp    v0.4s, v16.4s, v17.4s
+    addp    v1.4s, v18.4s, v19.4s
+    addp    v2.4s, v20.4s, v21.4s
+    addp    v3.4s, v22.4s, v23.4s
+    addp    v0.4s, v0.4s, v1.4s
+    addp    v2.4s, v2.4s, v3.4s
+    stp     q0, q2, [x6]
+    ret
+    .size svt_sadwxhx8d_dotprod_asm, .-svt_sadwxhx8d_dotprod_asm
+
+// void svt_sad8xhx8d_neon_asm(
+//     const uint8_t* src, uint32_t src_stride, const uint8_t* ref,
+//     uint32_t ref_stride, uint32_t h, uint32_t out[8])
+// Single-pass 8-way SAD for w == 8 (h <= 256, zero 16-bit overflow).
+    .p2align 5
+    .global svt_sad8xhx8d_neon_asm
+    .hidden svt_sad8xhx8d_neon_asm
+    .type svt_sad8xhx8d_neon_asm, %function
+svt_sad8xhx8d_neon_asm:
+    .irp reg,16,17,18,19,20,21,22,23
+        movi v\reg\().8h, #0
+    .endr
+    .p2align 4
+.Lsad8x8_row:
+    ldr     d0, [x0]
+    ldr     q1, [x2]
+    add     x0, x0, w1, uxtw
+    add     x2, x2, w3, uxtw
+    ext     v2.16b, v1.16b, v1.16b, #1
+    ext     v3.16b, v1.16b, v1.16b, #2
+    ext     v4.16b, v1.16b, v1.16b, #3
+    uabal   v16.8h, v0.8b, v1.8b
+    uabal   v17.8h, v0.8b, v2.8b
+    uabal   v18.8h, v0.8b, v3.8b
+    uabal   v19.8h, v0.8b, v4.8b
+    ext     v2.16b, v1.16b, v1.16b, #4
+    ext     v3.16b, v1.16b, v1.16b, #5
+    ext     v4.16b, v1.16b, v1.16b, #6
+    ext     v5.16b, v1.16b, v1.16b, #7
+    uabal   v20.8h, v0.8b, v2.8b
+    uabal   v21.8h, v0.8b, v3.8b
+    uabal   v22.8h, v0.8b, v4.8b
+    uabal   v23.8h, v0.8b, v5.8b
+    subs    w4, w4, #1
+    b.ne    .Lsad8x8_row
+
+    .irp reg,16,17,18,19,20,21,22,23
+        uaddlp v\reg\().4s, v\reg\().8h
+    .endr
+    addp    v0.4s, v16.4s, v17.4s
+    addp    v1.4s, v18.4s, v19.4s
+    addp    v2.4s, v20.4s, v21.4s
+    addp    v3.4s, v22.4s, v23.4s
+    addp    v0.4s, v0.4s, v1.4s
+    addp    v2.4s, v2.4s, v3.4s
+    stp     q0, q2, [x5]
+    ret
+    .size svt_sad8xhx8d_neon_asm, .-svt_sad8xhx8d_neon_asm
+
     .section .note.GNU-stack,"",%progbits

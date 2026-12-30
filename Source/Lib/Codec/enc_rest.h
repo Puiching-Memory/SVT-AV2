@@ -21,10 +21,22 @@
 extern "C" {
 #endif
 
+typedef struct LrShadowBufs {
+    uint16_t* recon[3];
+    uint16_t* src[3];
+    size_t    recon_cap[3];
+    size_t    src_cap[3];
+    int       src_stride[3];
+    int       src_height[3];
+    int       src_load_w[3];
+} LrShadowBufs;
+
 struct SequenceControlSet;
 struct PictureControlSet;
-void svt_aom_lr_build_shadows(struct SequenceControlSet* scs, struct PictureControlSet* pcs);
-void svt_aom_lr_free_shadows(struct PictureControlSet* pcs);
+void svt_aom_lr_build_shadows(struct SequenceControlSet* scs, struct PictureControlSet* pcs, LrShadowBufs* pool,
+                              bool luma_only);
+void svt_aom_lr_release_shadows(struct PictureControlSet* pcs);
+void svt_aom_lr_shadow_pool_free(LrShadowBufs* pool);
 struct AV2Common;
 struct EcBlkStruct;
 struct macroblockd;

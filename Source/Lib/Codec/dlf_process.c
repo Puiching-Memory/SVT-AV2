@@ -26,6 +26,7 @@
 static void dlf_context_dctor(Ptr p) {
     ThreadContext* thread_ctx = (ThreadContext*)p;
     DlfContext*    obj        = (DlfContext*)thread_ctx->priv;
+    svt_aom_dlf_shadow_pool_free(&obj->shadows);
     svt_aom_dlf_xd_free(obj->dlf_xd);
     SVT_FREE_ARRAY(obj);
 }
@@ -104,12 +105,23 @@ SvtErrorType svt_aom_dlf_kernel_iter(void* context) {
 
     // AV2 deblocking: RD-search the frame params into cm->lf, then apply (DLF -> CDEF).
     if (dlf_enable_flag) {
-        // Build the per-picture 16-bit DLF shadows once here (single-threaded), used by the
-        // search + apply below, then released.
-        svt_aom_dlf_build_shadows(scs, pcs);
-        svt_av2_dlf_search(pcs, context_ptr->dlf_xd);
-        svt_av2_dlf_frame(scs, pcs, context_ptr->dlf_xd);
-        svt_aom_dlf_free_shadows(pcs);
+        if (ppcs->dlf_ctrls.pick_from_q) {
+            // pick_from_q derives cm->lf strictly from qindex without touching shadow planes.
+            svt_av2_dlf_search(pcs, context_ptr->dlf_xd);
+            const struct loopfilter* const lf = &ppcs->av2_cm->lf;
+            if (lf->apply_deblocking_filter[0] || lf->apply_deblocking_filter[1] || lf->apply_deblocking_filter_u ||
+                lf->apply_deblocking_filter_v) {
+                svt_aom_dlf_build_shadows(scs, pcs, &context_ptr->shadows, true);
+                svt_av2_dlf_frame(scs, pcs, context_ptr->dlf_xd);
+                svt_aom_dlf_release_shadows(pcs);
+            }
+        } else {
+            // Reuse persistent per-thread 16-bit DLF shadows across frames (no per-frame mmap/munmap).
+            svt_aom_dlf_build_shadows(scs, pcs, &context_ptr->shadows, false);
+            svt_av2_dlf_search(pcs, context_ptr->dlf_xd);
+            svt_av2_dlf_frame(scs, pcs, context_ptr->dlf_xd);
+            svt_aom_dlf_release_shadows(pcs);
+        }
     } else {
         // The frame header still serializes cm->lf, so discard state from a recycled PCS.
         svt_memset(&ppcs->av2_cm->lf, 0, sizeof(ppcs->av2_cm->lf));

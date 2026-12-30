@@ -171,17 +171,17 @@ void svt_sad_loop_kernel_neon_dotprod(uint8_t* src, uint32_t src_stride, uint8_t
             break;
         }
         case 8: {
-            svt_sad_loop_kernel8xh_neon(src,
-                                        src_stride,
-                                        ref,
-                                        ref_stride,
-                                        block_height,
-                                        best_sad,
-                                        x_search_center,
-                                        y_search_center,
-                                        src_stride_raw,
-                                        search_area_width,
-                                        search_area_height);
+            svt_sad_loop_kernel8xh_neon_dotprod(src,
+                                                src_stride,
+                                                ref,
+                                                ref_stride,
+                                                block_height,
+                                                best_sad,
+                                                x_search_center,
+                                                y_search_center,
+                                                src_stride_raw,
+                                                search_area_width,
+                                                search_area_height);
             break;
         }
         case 12: {
@@ -317,17 +317,17 @@ void svt_sad_loop_kernel_neon_dotprod(uint8_t* src, uint32_t src_stride, uint8_t
             break;
         }
         case 8: {
-            svt_sad_loop_kernel8xh_neon(src,
-                                        src_stride,
-                                        ref,
-                                        ref_stride,
-                                        block_height,
-                                        best_sad,
-                                        x_search_center,
-                                        y_search_center,
-                                        src_stride_raw,
-                                        search_area_width,
-                                        search_area_height);
+            svt_sad_loop_kernel8xh_neon_dotprod(src,
+                                                src_stride,
+                                                ref,
+                                                ref_stride,
+                                                block_height,
+                                                best_sad,
+                                                x_search_center,
+                                                y_search_center,
+                                                src_stride_raw,
+                                                search_area_width,
+                                                search_area_height);
             break;
         }
         case 12: {

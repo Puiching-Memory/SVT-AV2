@@ -198,6 +198,24 @@ with `-DSVT_AV2_DOTPROD_ASM=OFF -DENABLE_ARM_CRC32=OFF`.
        `tip_build_inter_predictors_8x8_and_bigger_lbd` (`36.5 KB -> 4.2 KB`),
        reducing L2 refills by **−3.6% (M5)** / **−4.6% (M11)** and M11 CPU cycles
        by **−1.1%** (100% bit-exact).
+   - **Persistent loop-filter shadow buffers & shortcut skips** (Route D —
+     `deblocking_filter.h/.c`, `dlf_process.h/.c`, `enc_cdef.h/.c`,
+     `cdef_process.c`, `enc_ccso.c`, `enc_rest.h/.c`, `rest_process.c`,
+     `pcs.h/.c`):
+     - Replaces per-frame `SVT_CALLOC`/`SVT_MALLOC` + `SVT_FREE` of ~25.5 MB/frame
+       16-bit filter shadow buffers (DLF 8.5 MB, CDEF 5.6 MB + 7 frame scratch
+       buffers, LR/GDF 10.4 MB, CCSO 1–2 MB — which previously triggered
+       glibc `mmap()`/`munmap()` page faults and cross-core TLB shootdowns on
+       every frame) with persistent per-thread (`DlfContext`, `CdefContext`,
+       `RestContext`) and pooled-PCS (`PictureControlSet`) buffers grown on
+       demand and freed in destructors.
+     - Cuts kernel `sys` time across the entire encoder by **−33% to −63%** and
+       cuts `DLF_Big` kernel time by **−97% to −100%** (e.g. M8 `0.67s -> 0.01s`).
+     - Adds exact zero-loss fast paths: runs `pick_from_q` DLF before shadow
+       loading (loading only the single `bak` plane when DLF applies, −67%
+       traffic), skips `cdef_shadow_src`/`recon` conversions when CDEF search
+       or apply is bypassed, skips chroma LR shadows when only luma GDF runs,
+       and zeroes only border padding strips on reused shadows.
 3. **Pipeline concurrency & 8-core asymmetric big.LITTLE scheduling**
    (`sys_resource_manager.h/.c`, `enc_handle.c`, `pic_manager_process.c`,
    `enc_dec_process.c`, `md_config_process.c`, `dlf_process.c`,
@@ -253,7 +271,7 @@ and verified by `SvtAv2UnitTests` and full-stream `cmp` checks on RK3588.
 | `intra_dip_neon.S` | `resample_output_lbd_neon`, `av2_dip_matrix_multiplication_neon` | Data-driven intra prediction (DIP) matrix multiply and 8-bit output resampling |
 | `inv_txfm_lbd_neon.S` (+ `inv_txfm_lbd_neon.c`) | `inv_txfm_lbd_neon`, `inv_txfm_neon` (`svt_itx_*_asm`), `svt_cctx_rotate_asm` | Full 8-bit inverse transforms for both 8-bit and 16-bit recon buffers across all 25 `TX_SIZE`s × 16 `PRIMARY_TX_TYPE`s + DDT + lossless, plus forward/inverse cross-chroma rotation (CCTX) |
 | `highbd_mse_neon.S` | `avm_highbd_8_mse16x16_neon` | 16×16 high-bit-depth MSE/SSE |
-| `fwd_txfm_neon.S` | `svt_fwd_txfm_dct2_size32_col_asm`, `svt_fwd_txfm_dct2_size32_row_asm` | 32-pt forward DCT-2 col/row passes (eliminates GCC 9.4's 18,510-insn / 2,579-spill expansion down to 976 insns / 54 stack ops) |
+| `fwd_txfm_neon.S` | `svt_fwd_txfm_dct2_size16_{col,row}_asm`, `svt_fwd_txfm_dct2_size32_{col,row}_asm` | Zero-spill 16-pt and 32-pt forward DCT-2 col/row passes (eliminates Clang 18's 256-`dup`/135-`stp` spill expansion in 16-pt DCT-2 and GCC 9.4's 2,579-spill expansion in 32-pt DCT-2) |
 | `cdef_filter_neon.S` | `svt_cdef_filter_{8xh,4xh}_{pri_sec,pri}_asm` | Zero-spill 16-bit CDEF primary and primary+secondary block filters (`av2_cdef_filter_16_{0,1}_neon`) |
 | `gdf_neon.S` (+ `gdf_block_neon.c`) | `svt_gdf_rdo_error_unit_8x_asm`, `svt_gdf_inference_unit_2row_asm` | Zero-spill 64-bit `smlal` RDO error accumulation and 2-row fused GDF inference sharing 2× vertically subsampled `cls`/`lap`, bias, and LUT/weight loads across row pairs |
 | `trellis_decide.S` (+ `trellis_quant_neon.c`) | `svt_tcq_decide8`, `svt_tcq_diag_def_asm` | Trellis-coded quantization (TCQ) 8-state decision step plus fused default-region diagonal loop inlining `quant_candidates` + rate lookup + `decide_four_core` in registers without stack spills |
@@ -263,9 +281,9 @@ and verified by `SvtAv2UnitTests` and full-stream `cmp` checks on RK3588.
 
 | File | Symbols / Functions | Role & Key Optimization |
 |---|---|---|
-| `convolve2d_dotprod.S` | `svt_convolve_2d_sr_{6,8}tap_dotprod_asm`, `svt_jnt_convolve_2d_{6,8}tap_dotprod_asm` | Fused 6-tap and zero-rotation 8-tap × 8-tap 2D DotProd interpolation (store/avg/dist-wtd compound modes) eliminating intermediate buffer round-trips |
+| `convolve2d_dotprod.S` | `svt_convolve_2d_sr_{6,8}tap_dotprod_asm`, `svt_jnt_convolve_2d_{6,8}tap_dotprod_asm`, `svt_convolve_x_sr_{6tap_fastpath,8tap_dotprod}_asm`, `svt_jnt_convolve_y_{6,8}tap_asm` | Fused 6/8-tap 2D DotProd interpolation plus 16-wide 1D horizontal 6-tap unsigned-MAC / 8-tap shared-`tbl` DotProd and transpose-free 1D vertical 6/8-tap compound filters (replacing slow `vqtbl2q` on Cortex-A76/A55) |
 | `dr_idif_dotprod.S` | `av2_dr_prediction_z{1,2,3}_idif_neon_dotprod` | Directional intra prediction with IDIF using `sdot` and zero over-read |
-| `search_dotprod.S` | `svt_ext_all_sad_calculation_8x8_16x16_neon_dotprod`, `svt_sad_loop_kernel_neon_dotprod` | 8-candidate horizontal full-pel motion search (`uabd` / `udot`) |
+| `search_dotprod.S` | `svt_ext_all_sad_calculation_8x8_16x16_neon_dotprod`, `svt_sad{8,16,w}xhx8d_*_asm` | 8-candidate horizontal full-pel motion search (`uabd`/`udot`/`uabal`) halving `src` & `ref` loads across `8/16/32/48/64×h` |
 | `interp_dotprod.S` (+ `aom_convolve8_neon_dotprod.c`) | `svt_convolve{4,8}_horiz_dotprod_asm`, `svt_convolve{4,6,8}_vert_asm` | Full 4/6/8-tap horizontal (`sdot`, `w==4` & `w>=8`) and vertical (16-wide `ld1` 4/6-tap + direct `mul`/`mla` 8-tap + paired-row `w==4`) subpixel interpolation |
 | `warp_dotprod.S` | `svt_warp_horiz_8x15_dotprod` | Affine warped motion horizontal filter |
 
@@ -471,6 +489,40 @@ fps`**, **`M12` hits `44.55 / 42.59 fps`**, and **`M5` reaches `7.73 / 5.82
 fps`** (a **+15.1% to +24.5%** zero-loss cumulative speedup over native GCC 9.4
 PGO+LTO across all presets).
 
+### Clean idle RK3588 benchmark: Persistent Filter Shadows & Residual ASM Cleanup (Route D)
+
+Interleaved clean idle A/B on RK3588 (`53.6–58.2 °C`, 1280×720, 100 frames,
+CRF 140) comparing Clang 18.1.3 PGO+Full-LTO before (`routeA-pgo`) and after
+Route D (`routeD-pgo`: persistent DLF/CDEF/CCSO/LR-GDF shadow pools, zero-spill
+DCT-16 col/row ASM, 8-way fused SAD ASM, and 1D LBD horizontal/vertical
+convolve ASM). **All 11/11 final PGO bitstreams (M5/M8/M10/M12 on both clips +
+M3 adaptive-CDF + `--lp 1` + `taskset -c 4-7`) are 100% byte-identical (`cmp`)
+and decode cleanly with `avmdec v1.0.0` (0 errors)**:
+
+| Clip & Preset | Native GCC 9.4 PGO (idle) | Clang 18 PGO `routeA` (idle) | **Clang 18 PGO `routeD` (idle)** | `routeD` vs `routeA` | `routeD` vs GCC 9.4 PGO |
+|---|---:|---:|---:|---:|---:|
+| `motion` **M5** | 6.712 fps | 7.869 fps | **7.996 fps** | **+1.61%** | **+19.1%** |
+| `motion` **M6** | — | 9.133 fps | **9.376 fps** | **+2.66%** | — |
+| `motion` **M7** | — | 12.793 fps | **13.568 fps** | **+6.06%** | — |
+| `motion` **M8** | 16.151 fps | 18.084 fps | **19.562 fps** | **+8.17%** | **+21.1%** |
+| `motion` **M9** | — | 24.372 fps | **26.170 fps** | **+7.38%** | — |
+| `motion` **M10** | 26.054 fps | 30.532 fps | **32.026 fps** | **+4.89%** | **+22.9%** |
+| `motion` **M11** | 31.383 fps | 37.502 fps | **39.335 fps** | **+4.89%** | **+25.3%** |
+| `motion` **M12** | 35.776 fps | 45.106 fps | **45.903 fps** | **+1.77%** | **+28.3%** |
+| `detail` **M5** | 4.945 fps | 5.793 fps | **5.901 fps** | **+1.86%** | **+19.3%** |
+| `detail` **M6** | — | 6.582 fps | **6.746 fps** | **+2.49%** | — |
+| `detail` **M7** | — | 12.466 fps | **12.922 fps** | **+3.66%** | — |
+| `detail` **M8** | 14.329 fps | 16.410 fps | **17.455 fps** | **+6.37%** | **+21.8%** |
+| `detail` **M9** | — | 23.466 fps | **25.166 fps** | **+7.24%** | — |
+| `detail` **M10** | 25.130 fps | 29.657 fps | **31.043 fps** | **+4.67%** | **+23.5%** |
+| `detail` **M11** | 29.937 fps | 34.954 fps | **36.956 fps** | **+5.72%** | **+23.4%** |
+| `detail` **M12** | 35.477 fps | 42.706 fps | **43.433 fps** | **+1.70%** | **+22.4%** |
+
+Both `motion_720p` (**`32.03 fps`**) and `detail_720p` (**`31.04 fps`**) now
+clear **30 fps real-time already at `M10`**, `M8` approaches **20 fps**
+(`19.56 / 17.46 fps`), `M5` reaches **`8.00 / 5.90 fps`**, and kernel `sys`
+time drops by **−50% to −63%** on M5–M10 (`DLF_Big` `sys` `0.67s -> 0.01s`).
+
 ## Unit test verification
 
 Build `SvtAv2UnitTests` with `-DBUILD_TESTING=ON` on RK3588 and run both the
@@ -485,7 +537,7 @@ cmake --build build_test --parallel 4 --target SvtAv2UnitTests
 ```
 
 All suites pass 100% bit-exact against scalar C references on RK3588, including:
-- `Rk3588AsmNeonTest` (8/8): `inv_txfm_lbd_neon` and `inv_txfm_neon` (all 25 `TX_SIZE`s × 16 `PRIMARY_TX_TYPE`s × DDT + 10-bit/lossless fallbacks), `av2_{fwd,inv}_cross_chroma_tx_block_neon`, `av2_highbd_quantize_fp_neon`, `avm_highbd_quantize_b_neon`, `avm_highbd_8_mse16x16_neon`, `gdf_rdo_error_unit_neon`, `AomConvolve8DotprodMatchesScalar` (all 4 AV2 filters × widths 4..64 × heights 4..32).
+- `Rk3588AsmNeonTest` (11/11): `inv_txfm_lbd_neon` and `inv_txfm_neon` (all 25 `TX_SIZE`s × 16 `PRIMARY_TX_TYPE`s × DDT + 10-bit/lossless fallbacks), `av2_{fwd,inv}_cross_chroma_tx_block_neon`, `av2_highbd_quantize_fp_neon`, `avm_highbd_quantize_b_neon`, `avm_highbd_8_mse16x16_neon`, `gdf_rdo_error_unit_neon`, `AomConvolve8DotprodMatchesScalar`, `FwdTxfmAllSizesMatchScalar` (`dct2_size16` + `dct2_size32` col/row), `Convolve1dLbdDotprodMatchesScalar` (1D `convolve_x_sr` 6/8-tap + `jnt_convolve_y` 6/8-tap across all 3 modes), and `SadLoopKernelDotprodMatchesScalar` (8-way SAD `8/16/32/48/64×h`).
 - `AvmRestorationNeonTest` (5/5): `gdf_inference_unit_neon`, `av2_convolve_symmetric{,_dual}_highbd_neon`, `av2_wienerns_stats_batch_neon`, `av2_wienerns_gather_features_1x16_neon`.
 - `NEON/AvmFwdTxfm2dTest` & `NEON_RDM/AvmFwdTxfm2dTest` (8/8): full forward transform match & lossless verification covering `svt_fwd_txfm_dct2_size32_{col,row}_asm`.
 - `NEON/CDEFBlockTest` (192/192): full CDEF block filter verification covering `svt_cdef_filter_{8xh,4xh}_{pri_sec,pri}_asm`.

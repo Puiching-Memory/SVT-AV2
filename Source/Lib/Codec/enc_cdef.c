@@ -78,6 +78,16 @@ void svt_aom_cdef_build_shadows(SequenceControlSet* scs, PictureControlSet* pcs)
     AV2_COMMON*              av2cm    = ppcs->av2_cm;
     bool                     is_16bit = scs->static_config.encoder_bit_depth > SVT_EIGHT_BIT;
 
+    const bool needs_search = !ppcs->cdef_search_ctrls.use_reference_cdef_fs && !ppcs->cdef_search_ctrls.use_qp_strength;
+    const bool needs_apply  = ppcs->enable_restoration || ppcs->ccso_ctrls.enabled ||
+        ppcs->av2_cm->seq_params.enable_gdf || allow_tip_direct_output(ppcs->av2_cm) || svt_aom_pic_is_ref(ppcs) ||
+        scs->static_config.recon_enabled || scs->static_config.stat_report;
+    const bool need_recon = needs_search || needs_apply;
+    const bool need_src   = needs_search || (is_16bit && ppcs->ccso_ctrls.enabled);
+    if (!need_recon && !need_src) {
+        return;
+    }
+
     PictureBufferDesc* recon_pic;
     svt_aom_get_recon_pic(pcs, &recon_pic, is_16bit);
     PictureBufferDesc* input_pic = is_16bit ? pcs->input_frame16bit : ppcs->enhanced_pic;
@@ -89,10 +99,22 @@ void svt_aom_cdef_build_shadows(SequenceControlSet* scs, PictureControlSet* pcs)
         int stride, height;
         cdef_plane_dims(av2cm, pli, mi_cols, mi_rows, &stride, &height);
         const size_t sz = sizeof(uint16_t) * (size_t)stride * height;
-        SVT_MALLOC_NO_CHECK(pcs->cdef_shadow_recon[pli], sz);
-        SVT_MALLOC_NO_CHECK(pcs->cdef_shadow_src[pli], sz);
-        cdef_load_plane(pcs->cdef_shadow_recon[pli], stride, height, recon_pic, pli, is_16bit);
-        cdef_load_plane(pcs->cdef_shadow_src[pli], stride, height, input_pic, pli, is_16bit);
+        if (need_recon) {
+            if (pcs->cdef_shadow_recon_cap[pli] < sz) {
+                SVT_FREE(pcs->cdef_shadow_recon[pli]);
+                SVT_MALLOC_NO_CHECK(pcs->cdef_shadow_recon[pli], sz);
+                pcs->cdef_shadow_recon_cap[pli] = sz;
+            }
+            cdef_load_plane(pcs->cdef_shadow_recon[pli], stride, height, recon_pic, pli, is_16bit);
+        }
+        if (need_src) {
+            if (pcs->cdef_shadow_src_cap[pli] < sz) {
+                SVT_FREE(pcs->cdef_shadow_src[pli]);
+                SVT_MALLOC_NO_CHECK(pcs->cdef_shadow_src[pli], sz);
+                pcs->cdef_shadow_src_cap[pli] = sz;
+            }
+            cdef_load_plane(pcs->cdef_shadow_src[pli], stride, height, input_pic, pli, is_16bit);
+        }
     }
 }
 
@@ -100,6 +122,18 @@ void svt_aom_cdef_free_shadows(PictureControlSet* pcs) {
     for (int pli = 0; pli < 3; pli++) {
         SVT_FREE(pcs->cdef_shadow_recon[pli]);
         SVT_FREE(pcs->cdef_shadow_src[pli]);
+        pcs->cdef_shadow_recon_cap[pli] = 0;
+        pcs->cdef_shadow_src_cap[pli]   = 0;
+    }
+}
+
+void svt_aom_cdef_scratch_free(CdefFrameScratch* scratch) {
+    SVT_FREE(scratch->srcbuf);
+    for (int plane = 0; plane < 3; plane++) {
+        SVT_FREE(scratch->linebuf[plane]);
+        SVT_FREE(scratch->colbuf[plane]);
+        scratch->linebuf_cap[plane] = 0;
+        scratch->colbuf_cap[plane]  = 0;
     }
 }
 
@@ -133,7 +167,7 @@ buffers + a block context, so this:
      the shadow in place (dst planes are set from the shadow via av2_setup_dst_planes);
   3. writes the filtered shadow back to the recon and frees everything.
 */
-void svt_av2_cdef_frame(SequenceControlSet* scs, PictureControlSet* pcs, void* xd_ptr) {
+void svt_av2_cdef_frame(SequenceControlSet* scs, PictureControlSet* pcs, void* xd_ptr, CdefFrameScratch* scratch) {
     PictureParentControlSet* ppcs      = pcs->ppcs;
     AV2_COMMON*              av2cm     = ppcs->av2_cm;
     CdefInfo* const          cdef_info = &av2cm->cdef_info;
@@ -152,15 +186,29 @@ void svt_av2_cdef_frame(SequenceControlSet* scs, PictureControlSet* pcs, void* x
     YV12_BUFFER_CONFIG recon16;
     cdef_wrap_yv12(&recon16, av2cm, pcs->cdef_shadow_recon, num_planes, mi_cols, mi_rows);
 
-    // 2. Allocate the CDEF apply scratch buffers, set up the block context, then apply in place.
-    SVT_MALLOC_NO_CHECK(cdef_info->srcbuf, sizeof(*cdef_info->srcbuf) * CDEF_INBUF_SIZE);
+    // 2. Reuse persistent per-thread CDEF apply scratch buffers, then apply in place.
+    if (!scratch->srcbuf) {
+        SVT_MALLOC_NO_CHECK(scratch->srcbuf, sizeof(*scratch->srcbuf) * CDEF_INBUF_SIZE);
+    }
+    cdef_info->srcbuf = scratch->srcbuf;
     for (int plane = 0; plane < num_planes; plane++) {
-        const int shift = plane == AVM_PLANE_Y ? 0 : av2cm->seq_params.subsampling_x;
-        SVT_MALLOC_NO_CHECK(
-            cdef_info->linebuf[plane],
-            sizeof(*cdef_info->linebuf[plane]) * num_bufs * (CDEF_VBORDER << 1) * (luma_stride >> shift));
-        const int block_height = (CDEF_BLOCKSIZE << (MI_SIZE_LOG2 - shift)) * 2 * CDEF_VBORDER;
-        SVT_MALLOC_NO_CHECK(cdef_info->colbuf[plane], sizeof(*cdef_info->colbuf[plane]) * block_height * CDEF_HBORDER);
+        const int    shift       = plane == AVM_PLANE_Y ? 0 : av2cm->seq_params.subsampling_x;
+        const size_t line_sz     = sizeof(*scratch->linebuf[plane]) * (size_t)num_bufs * (CDEF_VBORDER << 1) *
+            (size_t)(luma_stride >> shift);
+        const int    block_height = (CDEF_BLOCKSIZE << (MI_SIZE_LOG2 - shift)) * 2 * CDEF_VBORDER;
+        const size_t col_sz       = sizeof(*scratch->colbuf[plane]) * (size_t)block_height * CDEF_HBORDER;
+        if (scratch->linebuf_cap[plane] < line_sz) {
+            SVT_FREE(scratch->linebuf[plane]);
+            SVT_MALLOC_NO_CHECK(scratch->linebuf[plane], line_sz);
+            scratch->linebuf_cap[plane] = line_sz;
+        }
+        if (scratch->colbuf_cap[plane] < col_sz) {
+            SVT_FREE(scratch->colbuf[plane]);
+            SVT_MALLOC_NO_CHECK(scratch->colbuf[plane], col_sz);
+            scratch->colbuf_cap[plane] = col_sz;
+        }
+        cdef_info->linebuf[plane] = scratch->linebuf[plane];
+        cdef_info->colbuf[plane]  = scratch->colbuf[plane];
     }
 
     MACROBLOCKD* xd = (MACROBLOCKD*)xd_ptr;
@@ -168,10 +216,10 @@ void svt_av2_cdef_frame(SequenceControlSet* scs, PictureControlSet* pcs, void* x
 
     av2_cdef_frame(&recon16, av2cm, xd, av2_cdef_init_fb_row);
 
-    SVT_FREE(cdef_info->srcbuf);
+    cdef_info->srcbuf = NULL;
     for (int plane = 0; plane < num_planes; plane++) {
-        SVT_FREE(cdef_info->linebuf[plane]);
-        SVT_FREE(cdef_info->colbuf[plane]);
+        cdef_info->linebuf[plane] = NULL;
+        cdef_info->colbuf[plane]  = NULL;
     }
 
     // 3. Write the filtered shadow back to the recon.

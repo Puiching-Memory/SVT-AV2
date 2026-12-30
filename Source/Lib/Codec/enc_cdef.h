@@ -17,9 +17,19 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-// Per-picture 16-bit CDEF shadows (recon + source)
+// Persistent per-thread CDEF frame-apply scratch buffers (grown on demand, freed in CdefContext dctor)
+typedef struct CdefFrameScratch {
+    uint16_t* srcbuf;
+    uint16_t* linebuf[3];
+    uint16_t* colbuf[3];
+    size_t    linebuf_cap[3];
+    size_t    colbuf_cap[3];
+} CdefFrameScratch;
+
+// Per-picture 16-bit CDEF shadows (recon + source), persisted on PCS and freed in pcs dctor
 void svt_aom_cdef_build_shadows(struct SequenceControlSet* scs, PictureControlSet* pcs);
 void svt_aom_cdef_free_shadows(PictureControlSet* pcs);
+void svt_aom_cdef_scratch_free(CdefFrameScratch* scratch);
 
 // Per-thread block context (xd)
 void* svt_aom_cdef_xd_alloc(void);
@@ -27,7 +37,7 @@ void  svt_aom_cdef_xd_free(void* xd);
 
 void svt_av2_cdef_search(struct SequenceControlSet* scs, PictureControlSet* pcs, uint32_t segment_index, void* xd);
 void svt_av2_cdef_finish(PictureControlSet* pcs);
-void svt_av2_cdef_frame(struct SequenceControlSet* scs, PictureControlSet* pcs, void* xd);
+void svt_av2_cdef_frame(struct SequenceControlSet* scs, PictureControlSet* pcs, void* xd, CdefFrameScratch* scratch);
 #ifdef __cplusplus
 }
 #endif

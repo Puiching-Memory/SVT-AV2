@@ -681,27 +681,11 @@ static AOM_FORCE_INLINE void dct2_size16_core(const int32x4_t a[8], const int32x
     }
 }
 
-static AOM_FORCE_INLINE void fwd_txfm_dct2_size16_row_neon(const int* src, int* dst, int shift, int line, int scale) {
-    const int* tx_mat = tx_kernel_dct2_size16[FWD_TXFM][0];
+extern void svt_fwd_txfm_dct2_size16_col_asm(const int16_t* src, int32_t* dst, int shift, int line, int stride);
+extern void svt_fwd_txfm_dct2_size16_row_asm(const int32_t* src, int32_t* dst, int shift, int line, int scale);
 
-    do {
-        int32x4_t a[8], b[8];
-        for (int i = 0; i < 8; i += 4) {
-            int32x4_t s[8];
-            load_s32_4x4(src + i, 16, &s[0], &s[1], &s[2], &s[3]);
-            load_s32_4x4(src + 16 - 4 - i, 16, &s[4], &s[5], &s[6], &s[7]);
-            transpose_elems_inplace_s32_4x4(&s[0], &s[1], &s[2], &s[3]);
-            transpose_elems_inplace_s32_4x4(&s[4], &s[5], &s[6], &s[7]);
-
-            butterfly8_s32(s, a + i, b + i);
-        }
-
-        dct2_size16_core(a, b, dst, shift, scale, true, 16, tx_mat);
-
-        src += 4 * 16;
-        dst += 4 * 16;
-        line -= 4;
-    } while (line != 0);
+static NOINLINE void fwd_txfm_dct2_size16_row_neon(const int* src, int* dst, int shift, int line, int scale) {
+    svt_fwd_txfm_dct2_size16_row_asm(src, dst, shift, line, scale);
 }
 
 static AOM_FORCE_INLINE void dct2_size32_odd_core(const int32x4_t b[4], int32x4_t odd[16], int i, const int* tx_mat) {
@@ -1015,24 +999,8 @@ static AOM_FORCE_INLINE void fwd_txfm_dct2_size8_col_neon(const int16_t* src, in
     } while (j < line);
 }
 
-static AOM_FORCE_INLINE void fwd_txfm_dct2_size16_col_neon(const int16_t* src, int* dst, int shift, int line,
-                                                           int stride) {
-    const int* tx_mat = tx_kernel_dct2_size16[FWD_TXFM][0];
-
-    int nz = line;
-    do {
-        int32x4_t a[8], b[8];
-        load_head2_tail2_butterfly4_s16(src + 0 * stride, src + 15 * stride, stride, a + 0, b + 0);
-        load_head2_tail2_butterfly4_s16(src + 2 * stride, src + 13 * stride, stride, a + 2, b + 2);
-        load_head2_tail2_butterfly4_s16(src + 4 * stride, src + 11 * stride, stride, a + 4, b + 4);
-        load_head2_tail2_butterfly4_s16(src + 6 * stride, src + 9 * stride, stride, a + 6, b + 6);
-
-        dct2_size16_core(a, b, dst, shift, 0, false, line, tx_mat);
-
-        src += 4;
-        dst += 4;
-        nz -= 4;
-    } while (nz != 0);
+static NOINLINE void fwd_txfm_dct2_size16_col_neon(const int16_t* src, int* dst, int shift, int line, int stride) {
+    svt_fwd_txfm_dct2_size16_col_asm(src, dst, shift, line, stride);
 }
 
 static NOINLINE void fwd_txfm_dct2_size32_col_neon(const int16_t* src, int* dst, int shift, int line, int stride) {

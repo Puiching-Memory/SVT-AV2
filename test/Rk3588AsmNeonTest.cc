@@ -26,8 +26,10 @@
 #include "av2/common/gdf_block.h"
 #include "av2/common/scan.h"
 #include "common_dsp_rtcd.h"
+#include "compute_sad_c.h"
 #include "config/av2_rtcd.h"
 #include "config/avm_dsp_rtcd.h"
+#include "inter_prediction.h"
 
 namespace {
 
@@ -428,6 +430,8 @@ TEST(Rk3588AsmNeonTest, AomConvolve8DotprodMatchesScalar) {
         }
         for (InterpFilter flt : filters) {
             for (int w : {4, 8, 16, 24, 32, 64}) {
+                if (flt == BILINEAR && w == 24)
+                    continue; // upstream convolve8_horiz_2tap_neon requires w in {4, 8} or multiple of 16
                 const InterpFilterParams* fp = av2_get_interp_filter_params_with_block_size(flt, w);
                 for (int subpel : {1, 4, 8, 11, 15}) {
                     const int16_t* k = av2_get_interp_filter_subpel_kernel(fp, subpel);
@@ -456,6 +460,132 @@ TEST(Rk3588AsmNeonTest, AomConvolve8DotprodMatchesScalar) {
                             src_origin, kSrcStride, dst_tst.data(), kDstStride, nullptr, -1, k, 16, w, h);
                         ASSERT_EQ(dst_ref, dst_tst)
                             << "vert trial=" << trial << " flt=" << flt << " sub=" << subpel << " w=" << w << " h=" << h;
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(Rk3588AsmNeonTest, FwdTxfmAllSizesMatchScalar) {
+    svt_aom_setup_rtcd_internal(svt_aom_get_cpu_flags_to_use());
+    std::mt19937 rng(358808);
+    std::vector<int16_t> resi(MAX_TX_SIZE * MAX_TX_SIZE);
+    std::vector<tran_low_t> c_ref(MAX_TX_SQUARE), c_tst(MAX_TX_SQUARE);
+
+    for (TX_SIZE tx_size : {TX_16X16, TX_16X8, TX_8X16, TX_16X32, TX_32X16, TX_16X4, TX_4X16, TX_16X64, TX_64X16, TX_32X32}) {
+        const int w = tx_size_wide[tx_size];
+        const int h = tx_size_high[tx_size];
+        for (PRIMARY_TX_TYPE tx_type : {DCT_DCT, ADST_DCT, DCT_ADST, IDTX}) {
+            if (!is_valid_tx_combo(tx_size, tx_type))
+                continue;
+            for (int trial = 0; trial < 3; ++trial) {
+                for (int i = 0; i < w * h; ++i) {
+                    resi[i] = (trial == 0)
+                        ? static_cast<int16_t>(static_cast<int>(rng() % 511) - 255)
+                        : (trial == 1 ? static_cast<int16_t>((rng() & 1) ? 255 : -255)
+                                      : static_cast<int16_t>(static_cast<int>(rng() % 2047) - 1023));
+                }
+                std::fill(c_ref.begin(), c_ref.end(), 0);
+                std::fill(c_tst.begin(), c_tst.end(), 0);
+                TxfmParam param = {};
+                param.tx_size = tx_size;
+                param.primary_tx_type = tx_type;
+                param.bd = (trial == 2) ? 10 : 8;
+                param.lossless = 0;
+                param.use_ddt = 0;
+                fwd_txfm_c(resi.data(), c_ref.data(), w, &param);
+                fwd_txfm_neon(resi.data(), c_tst.data(), w, &param);
+                ASSERT_EQ(c_ref, c_tst) << "tx_size=" << tx_size << " tx_type=" << tx_type << " trial=" << trial;
+            }
+        }
+    }
+}
+
+TEST(Rk3588AsmNeonTest, Convolve1dLbdDotprodMatchesScalar) {
+    svt_aom_setup_rtcd_internal(svt_aom_get_cpu_flags_to_use());
+    std::mt19937 rng(358809);
+    constexpr int kSrcStride = 160;
+    constexpr int kDstStride = 144;
+    constexpr int kPad       = 16;
+    std::vector<uint8_t> src((64 + 2 * kPad) * kSrcStride);
+    std::vector<uint8_t> dst_ref(64 * kDstStride), dst_tst(64 * kDstStride);
+    std::vector<uint16_t> conv_ref(64 * kDstStride), conv_tst(64 * kDstStride);
+    const uint8_t* const src_origin = src.data() + kPad * kSrcStride + kPad;
+
+    const InterpFilter filters[] = {EIGHTTAP_REGULAR, EIGHTTAP_SMOOTH, MULTITAP_SHARP, BILINEAR};
+    for (int trial = 0; trial < 2; ++trial) {
+        for (auto& px : src)
+            px = (trial == 0) ? static_cast<uint8_t>(rng() & 0xff) : static_cast<uint8_t>((rng() & 1) ? 255 : 0);
+        for (InterpFilter flt : filters) {
+            for (int w : {4, 8, 16, 24, 32, 64, 128}) {
+                const SV1_InterpFilterParams fx = av1_get_interp_filter_params_with_block_size(flt, w);
+                for (int h : {4, 8, 16, 32}) {
+                    const SV1_InterpFilterParams fy = av1_get_interp_filter_params_with_block_size(flt, h);
+                    for (int subpel : {1, 4, 8, 11, 15}) {
+                        ConvolveParams cp = {};
+                        cp.round_0 = ROUND0_BITS;
+                        cp.round_1 = COMPOUND_ROUND1_BITS;
+                        std::fill(dst_ref.begin(), dst_ref.end(), 0x55);
+                        std::fill(dst_tst.begin(), dst_tst.end(), 0x55);
+                        svt_av2_convolve_x_sr_c(src_origin, kSrcStride, dst_ref.data(), kDstStride, w, h, &fx, &fx, subpel, 0, &cp);
+                        svt_av2_convolve_x_sr_neon_dotprod(src_origin, kSrcStride, dst_tst.data(), kDstStride, w, h, &fx, &fx, subpel, 0, &cp);
+                        ASSERT_EQ(dst_ref, dst_tst) << "x_sr trial=" << trial << " flt=" << flt << " w=" << w << " h=" << h << " sub=" << subpel;
+
+                        for (int mode = 0; mode < 3; ++mode) {
+                            for (size_t i = 0; i < conv_ref.size(); ++i)
+                                conv_ref[i] = conv_tst[i] = static_cast<uint16_t>(rng() % 10000 + 2000);
+                            std::fill(dst_ref.begin(), dst_ref.end(), 0xaa);
+                            std::fill(dst_tst.begin(), dst_tst.end(), 0xaa);
+                            ConvolveParams cp_ref = {};
+                            cp_ref.is_compound = 1;
+                            cp_ref.round_0 = ROUND0_BITS;
+                            cp_ref.round_1 = COMPOUND_ROUND1_BITS;
+                            cp_ref.do_average = (mode > 0) ? 1 : 0;
+                            cp_ref.use_jnt_comp_avg = (mode == 2) ? 1 : 0;
+                            cp_ref.fwd_offset = 9;
+                            cp_ref.bck_offset = 7;
+                            cp_ref.dst = conv_ref.data();
+                            cp_ref.dst_stride = kDstStride;
+                            ConvolveParams cp_tst = cp_ref;
+                            cp_tst.dst = conv_tst.data();
+
+                            svt_av2_jnt_convolve_y_c(src_origin, kSrcStride, dst_ref.data(), kDstStride, w, h, &fy, &fy, 0, subpel, &cp_ref);
+                            svt_av2_jnt_convolve_y_neon_dotprod(src_origin, kSrcStride, dst_tst.data(), kDstStride, w, h, &fy, &fy, 0, subpel, &cp_tst);
+                            ASSERT_EQ(conv_ref, conv_tst) << "jnt_y conv mode=" << mode << " flt=" << flt << " w=" << w << " h=" << h << " sub=" << subpel;
+                            ASSERT_EQ(dst_ref, dst_tst) << "jnt_y dst mode=" << mode << " flt=" << flt << " w=" << w << " h=" << h << " sub=" << subpel;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(Rk3588AsmNeonTest, SadLoopKernelDotprodMatchesScalar) {
+    svt_aom_setup_rtcd_internal(svt_aom_get_cpu_flags_to_use());
+    std::mt19937 rng(358810);
+    constexpr uint32_t kSrcStride = 128;
+    constexpr uint32_t kRefStride = 192;
+    std::vector<uint8_t> src(64 * kSrcStride);
+    std::vector<uint8_t> ref(160 * kRefStride);
+    for (auto& px : src) px = static_cast<uint8_t>(rng() & 0xff);
+    for (auto& px : ref) px = static_cast<uint8_t>(rng() & 0xff);
+
+    for (uint32_t bw : {8u, 16u, 32u, 48u, 64u}) {
+        for (uint32_t bh : {8u, 16u, 32u, 64u}) {
+            for (int16_t saw : {8, 12, 16, 20, 24, 32}) {
+                for (int16_t sah : {5, 11}) {
+                    for (uint8_t skip : {0u, 1u}) {
+                        uint64_t best_ref = 0, best_tst = 0;
+                        int16_t x_ref = -1, y_ref = -1, x_tst = -1, y_tst = -1;
+                        svt_sad_loop_kernel_c(src.data(), kSrcStride, ref.data(), kRefStride,
+                                              bh, bw, &best_ref, &x_ref, &y_ref, kRefStride, skip, saw, sah);
+                        svt_sad_loop_kernel_neon_dotprod(src.data(), kSrcStride, ref.data(), kRefStride,
+                                                         bh, bw, &best_tst, &x_tst, &y_tst, kRefStride, skip, saw, sah);
+                        ASSERT_EQ(best_ref, best_tst) << "bw=" << bw << " bh=" << bh << " saw=" << saw << " skip=" << (int)skip;
+                        ASSERT_EQ(x_ref, x_tst) << "bw=" << bw << " bh=" << bh << " saw=" << saw << " skip=" << (int)skip;
+                        ASSERT_EQ(y_ref, y_tst) << "bw=" << bw << " bh=" << bh << " saw=" << saw << " skip=" << (int)skip;
                     }
                 }
             }

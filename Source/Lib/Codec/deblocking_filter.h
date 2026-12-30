@@ -23,9 +23,11 @@ extern "C" {
 // Forward-declared so the block context can be typed without pulling in blockd.h.
 struct macroblockd;
 
-// Per-picture 16-bit DLF shadows (recon + source + backup)
-void svt_aom_dlf_build_shadows(struct SequenceControlSet* scs, PictureControlSet* pcs);
-void svt_aom_dlf_free_shadows(PictureControlSet* pcs);
+// Per-picture 16-bit DLF shadows backed by persistent per-thread DlfShadowBufs
+void svt_aom_dlf_build_shadows(struct SequenceControlSet* scs, PictureControlSet* pcs, DlfShadowBufs* pool,
+                               bool bak_only);
+void svt_aom_dlf_release_shadows(PictureControlSet* pcs);
+void svt_aom_dlf_shadow_pool_free(DlfShadowBufs* pool);
 
 // Per-thread block context (xd)
 struct macroblockd* svt_aom_dlf_xd_alloc(void);

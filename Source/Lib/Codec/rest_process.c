@@ -30,10 +30,11 @@
  * Rest Context
  **************************************/
 typedef struct RestContext {
-    Dctor dctor;
-    Fifo* rest_input_fifo_ptr;
-    Fifo* rest_output_fifo_ptr;
-    Fifo* picture_demux_fifo_ptr;
+    Dctor        dctor;
+    Fifo*        rest_input_fifo_ptr;
+    Fifo*        rest_output_fifo_ptr;
+    Fifo*        picture_demux_fifo_ptr;
+    LrShadowBufs shadows;
 } RestContext;
 
 SvtErrorType psnr_calculations(PictureControlSet* pcs, SequenceControlSet* scs, bool free_memory);
@@ -43,6 +44,7 @@ void         pad_ref_and_set_flags(PictureControlSet* pcs, SequenceControlSet* s
 static void rest_context_dctor(Ptr p) {
     ThreadContext* thread_ctx = (ThreadContext*)p;
     RestContext*   obj        = (RestContext*)thread_ctx->priv;
+    svt_aom_lr_shadow_pool_free(&obj->shadows);
     SVT_FREE_ARRAY(obj);
 }
 
@@ -328,7 +330,8 @@ SvtErrorType svt_aom_rest_kernel_iter(void* context) {
         bool run_gdf = ppcs->av2_cm->seq_params.enable_gdf && ppcs->gdf_ctrls.enabled && !pcs->tip_first_skip;
         if (run_lr || run_gdf) {
             // Whole-frame loop-restoration: the search fills av2_cm->rst_info, then the apply consumes it.
-            svt_aom_lr_build_shadows(scs, pcs);
+            // When only GDF runs (luma-only), skip building chroma shadow planes.
+            svt_aom_lr_build_shadows(scs, pcs, &context_ptr->shadows, !run_lr);
             if (run_gdf) {
                 svt_av2_gdf_prepare(scs, pcs);
             }
@@ -356,7 +359,7 @@ SvtErrorType svt_aom_rest_kernel_iter(void* context) {
             } else {
                 ppcs->av2_cm->gdf_info.gdf_mode = 0;
             }
-            svt_aom_lr_free_shadows(pcs);
+            svt_aom_lr_release_shadows(pcs);
         } else {
             for (int p = 0; p < MAX_MB_PLANE; p++) {
                 ppcs->av2_cm->rst_info[p].frame_restoration_type = RESTORE_NONE;

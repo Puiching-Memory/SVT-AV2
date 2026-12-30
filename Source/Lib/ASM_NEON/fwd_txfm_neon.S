@@ -757,4 +757,405 @@ svt_fwd_txfm_dct2_size32_row_asm:
     ret
     .size svt_fwd_txfm_dct2_size32_row_asm, .-svt_fwd_txfm_dct2_size32_row_asm
 
+// ============================================================================
+// void svt_fwd_txfm_dct2_size16_col_asm(
+//     const int16_t* src,   // x0
+//     int32_t* dst,         // x1
+//     int shift,            // w2
+//     int line,             // w3 (multiple of 4)
+//     int stride)           // w4 (in int16_t elements)
+//
+// Zero-spill AArch64 NEON 16-pt DCT-2 column pass, 100% bit-exact with
+// fwd_txfm_dct2_size16_col_neon(). Reuses .Ldct32_ev2_mat and .Ldct32_ev48_mat.
+// ============================================================================
+    .p2align 5
+    .global svt_fwd_txfm_dct2_size16_col_asm
+    .hidden svt_fwd_txfm_dct2_size16_col_asm
+    .type svt_fwd_txfm_dct2_size16_col_asm, %function
+svt_fwd_txfm_dct2_size16_col_asm:
+    stp     d8,  d9,  [sp, #-48]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+
+    neg     w5, w2                  // -shift
+    dup     v8.4s, w5               // v_negshift
+    add     w6, w5, #6              // -shift + 6
+    dup     v9.4s, w6               // v_shift_plus6
+
+    sxtw    x4, w4
+    lsl     x4, x4, #1              // sstride = stride * 2 bytes
+    sxtw    x7, w3
+    lsl     x7, x7, #2              // dstride = line * 4 bytes
+
+    add     x8, x4, x4, lsl #1      // 3 * sstride
+    add     x8, x8, x8, lsl #2      // 15 * sstride
+
+    adrp    x12, .Ldct32_ev2_mat
+    add     x12, x12, :lo12:.Ldct32_ev2_mat
+    adrp    x13, .Ldct32_ev48_mat
+    add     x13, x13, :lo12:.Ldct32_ev48_mat
+
+    .p2align 4
+.Lcol16_loop:
+    mov     x9, x0                  // top = src
+    add     x10, x0, x8             // bot = src + 15 * sstride
+
+    // Load 8 symmetric pairs -> a[0..7] in v24..v31, b[0..7] in v16..v23 (zero spills)
+    ldr     d0, [x9]
+    add     x9, x9, x4
+    ldr     d4, [x10]
+    sub     x10, x10, x4
+    ldr     d1, [x9]
+    add     x9, x9, x4
+    ldr     d5, [x10]
+    sub     x10, x10, x4
+    ldr     d2, [x9]
+    add     x9, x9, x4
+    ldr     d6, [x10]
+    sub     x10, x10, x4
+    ldr     d3, [x9]
+    add     x9, x9, x4
+    ldr     d7, [x10]
+    sub     x10, x10, x4
+    saddl   v24.4s, v0.4h, v4.4h
+    ssubl   v16.4s, v0.4h, v4.4h
+    saddl   v25.4s, v1.4h, v5.4h
+    ssubl   v17.4s, v1.4h, v5.4h
+    saddl   v26.4s, v2.4h, v6.4h
+    ssubl   v18.4s, v2.4h, v6.4h
+    saddl   v27.4s, v3.4h, v7.4h
+    ssubl   v19.4s, v3.4h, v7.4h
+
+    ldr     d0, [x9]
+    add     x9, x9, x4
+    ldr     d4, [x10]
+    sub     x10, x10, x4
+    ldr     d1, [x9]
+    add     x9, x9, x4
+    ldr     d5, [x10]
+    sub     x10, x10, x4
+    ldr     d2, [x9]
+    add     x9, x9, x4
+    ldr     d6, [x10]
+    sub     x10, x10, x4
+    ldr     d3, [x9]
+    ldr     d7, [x10]
+    saddl   v28.4s, v0.4h, v4.4h
+    ssubl   v20.4s, v0.4h, v4.4h
+    saddl   v29.4s, v1.4h, v5.4h
+    ssubl   v21.4s, v1.4h, v5.4h
+    saddl   v30.4s, v2.4h, v6.4h
+    ssubl   v22.4s, v2.4h, v6.4h
+    saddl   v31.4s, v3.4h, v7.4h
+    ssubl   v23.4s, v3.4h, v7.4h
+
+    // Butterfly 8 on a[0..7] (v24..v31) -> c[0..3] in v0..v3, d[0..3] in v24..v27
+    add     v0.4s, v24.4s, v31.4s
+    sub     v24.4s, v24.4s, v31.4s
+    add     v1.4s, v25.4s, v30.4s
+    sub     v25.4s, v25.4s, v30.4s
+    add     v2.4s, v26.4s, v29.4s
+    sub     v26.4s, v26.4s, v29.4s
+    add     v3.4s, v27.4s, v28.4s
+    sub     v27.4s, v27.4s, v28.4s
+
+    // Butterfly 4 on c[0..3] -> e0,e1 (v4,v5), f0,f1 (v6,v7), g0,h1 (v0,v1)
+    add     v4.4s, v0.4s, v3.4s
+    sub     v6.4s, v0.4s, v3.4s
+    add     v5.4s, v1.4s, v2.4s
+    sub     v7.4s, v1.4s, v2.4s
+    add     v0.4s, v4.4s, v5.4s     // g0
+    sub     v1.4s, v4.4s, v5.4s     // h1
+
+    // even[0,2,4,6] (out 0,4,8,12) -> v28, v29, v30, v31
+    ldr     q2, [x13, #64]          // {83, 35, 35, -83}
+    srshl   v28.4s, v0.4s, v9.4s    // out 0
+    srshl   v30.4s, v1.4s, v9.4s    // out 8
+    mul     v3.4s, v6.4s, v2.s[0]
+    mul     v4.4s, v6.4s, v2.s[2]
+    mla     v3.4s, v7.4s, v2.s[1]
+    mla     v4.4s, v7.4s, v2.s[3]
+    srshl   v29.4s, v3.4s, v8.4s    // out 4
+    srshl   v31.4s, v4.4s, v8.4s    // out 12
+
+    // even[1,3,5,7] (out 2,6,10,14) from d[0..3] (v24..v27) -> v10..v13
+    ldp     q4, q5, [x13, #0]
+    ldp     q6, q7, [x13, #32]
+    mul     v0.4s, v24.4s, v4.s[0]
+    mul     v1.4s, v24.4s, v5.s[0]
+    mul     v2.4s, v24.4s, v6.s[0]
+    mul     v3.4s, v24.4s, v7.s[0]
+    mla     v0.4s, v25.4s, v4.s[1]
+    mla     v1.4s, v25.4s, v5.s[1]
+    mla     v2.4s, v25.4s, v6.s[1]
+    mla     v3.4s, v25.4s, v7.s[1]
+    mla     v0.4s, v26.4s, v4.s[2]
+    mla     v1.4s, v26.4s, v5.s[2]
+    mla     v2.4s, v26.4s, v6.s[2]
+    mla     v3.4s, v26.4s, v7.s[2]
+    mla     v0.4s, v27.4s, v4.s[3]
+    mla     v1.4s, v27.4s, v5.s[3]
+    mla     v2.4s, v27.4s, v6.s[3]
+    mla     v3.4s, v27.4s, v7.s[3]
+    srshl   v10.4s, v0.4s, v8.4s    // out 2
+    srshl   v11.4s, v1.4s, v8.4s    // out 6
+    srshl   v12.4s, v2.4s, v8.4s    // out 10
+    srshl   v13.4s, v3.4s, v8.4s    // out 14
+
+    // odd[0..3] (out 1,3,5,7) from b[0..7] (v16..v23) -> v0..v3, store out 0..7
+    mov     x9, x12
+    mov     x10, x1
+    DOT4_D8 x9, v0, v1, v2, v3
+    srshl   v0.4s, v0.4s, v8.4s
+    srshl   v1.4s, v1.4s, v8.4s
+    srshl   v2.4s, v2.4s, v8.4s
+    srshl   v3.4s, v3.4s, v8.4s
+    str     q28, [x10]
+    add     x10, x10, x7
+    str     q0,  [x10]
+    add     x10, x10, x7
+    str     q10, [x10]
+    add     x10, x10, x7
+    str     q1,  [x10]
+    add     x10, x10, x7
+    str     q29, [x10]
+    add     x10, x10, x7
+    str     q2,  [x10]
+    add     x10, x10, x7
+    str     q11, [x10]
+    add     x10, x10, x7
+    str     q3,  [x10]
+    add     x10, x10, x7
+
+    // odd[4..7] (out 9,11,13,15) from b[0..7] (v16..v23) -> v0..v3, store out 8..15
+    DOT4_D8 x9, v0, v1, v2, v3
+    srshl   v0.4s, v0.4s, v8.4s
+    srshl   v1.4s, v1.4s, v8.4s
+    srshl   v2.4s, v2.4s, v8.4s
+    srshl   v3.4s, v3.4s, v8.4s
+    str     q30, [x10]
+    add     x10, x10, x7
+    str     q0,  [x10]
+    add     x10, x10, x7
+    str     q12, [x10]
+    add     x10, x10, x7
+    str     q1,  [x10]
+    add     x10, x10, x7
+    str     q31, [x10]
+    add     x10, x10, x7
+    str     q2,  [x10]
+    add     x10, x10, x7
+    str     q13, [x10]
+    add     x10, x10, x7
+    str     q3,  [x10]
+
+    add     x0, x0, #8              // src += 4 int16_t
+    add     x1, x1, #16             // dst += 4 int32_t
+    subs    w3, w3, #4
+    b.ne    .Lcol16_loop
+
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #48
+    ret
+    .size svt_fwd_txfm_dct2_size16_col_asm, .-svt_fwd_txfm_dct2_size16_col_asm
+
+
+// Helper macro for 16-pt row pass: optional scale + 4x4 transpose + store (stride 64B)
+.macro STORE_ROW16_BLOCK4 dst, off
+    cbz     w4, 1f
+    sqrdmulh v4.4s, v0.4s, v9.4s
+    sqrdmulh v5.4s, v1.4s, v9.4s
+    sqrdmulh v6.4s, v2.4s, v9.4s
+    sqrdmulh v7.4s, v3.4s, v9.4s
+    add     v0.4s, v0.4s, v4.4s
+    add     v1.4s, v1.4s, v5.4s
+    add     v2.4s, v2.4s, v6.4s
+    add     v3.4s, v3.4s, v7.4s
+1:
+    TRANSPOSE_4X4_S32 v0, v1, v2, v3, v4, v5, v6, v7
+    str     q0, [\dst, #(\off)]
+    str     q1, [\dst, #(\off + 64)]
+    str     q2, [\dst, #(\off + 128)]
+    str     q3, [\dst, #(\off + 192)]
+.endm
+
+// ============================================================================
+// void svt_fwd_txfm_dct2_size16_row_asm(
+//     const int32_t* src,   // x0 (stride = 16 ints = 64 bytes)
+//     int32_t* dst,         // x1 (stride = 16 ints = 64 bytes)
+//     int shift,            // w2
+//     int line,             // w3 (multiple of 4)
+//     int scale)            // w4 (0 or NewSqrt2 scale)
+//
+// Zero-spill AArch64 NEON 16-pt DCT-2 row pass, 100% bit-exact with
+// fwd_txfm_dct2_size16_row_neon().
+// ============================================================================
+    .p2align 5
+    .global svt_fwd_txfm_dct2_size16_row_asm
+    .hidden svt_fwd_txfm_dct2_size16_row_asm
+    .type svt_fwd_txfm_dct2_size16_row_asm, %function
+svt_fwd_txfm_dct2_size16_row_asm:
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    neg     w5, w2                  // -shift
+    dup     v8.4s, w5               // v_negshift
+    dup     v9.4s, w4               // v_scale
+    add     w6, w5, #6              // -shift + 6
+    dup     v14.4s, w6              // v_shift_plus6
+
+    adrp    x12, .Ldct32_ev2_mat
+    add     x12, x12, :lo12:.Ldct32_ev2_mat
+    adrp    x13, .Ldct32_ev48_mat
+    add     x13, x13, :lo12:.Ldct32_ev48_mat
+
+    .p2align 4
+.Lrow16_loop:
+    // Load cols 0..3 & 12..15, transpose, butterfly -> a[0..3] in v24..v27, b[0..3] in v16..v19
+    ldr     q0, [x0, #0]
+    ldr     q1, [x0, #64]
+    ldr     q2, [x0, #128]
+    ldr     q3, [x0, #192]
+    TRANSPOSE_4X4_S32 v0, v1, v2, v3, v4, v5, v6, v7
+    ldr     q4, [x0, #48]
+    ldr     q5, [x0, #112]
+    ldr     q6, [x0, #176]
+    ldr     q7, [x0, #240]
+    TRANSPOSE_4X4_S32 v4, v5, v6, v7, v10, v11, v12, v13
+    add     v24.4s, v0.4s, v7.4s
+    sub     v16.4s, v0.4s, v7.4s
+    add     v25.4s, v1.4s, v6.4s
+    sub     v17.4s, v1.4s, v6.4s
+    add     v26.4s, v2.4s, v5.4s
+    sub     v18.4s, v2.4s, v5.4s
+    add     v27.4s, v3.4s, v4.4s
+    sub     v19.4s, v3.4s, v4.4s
+
+    // Load cols 4..7 & 8..11, transpose, butterfly -> a[4..7] in v28..v31, b[4..7] in v20..v23
+    ldr     q0, [x0, #16]
+    ldr     q1, [x0, #80]
+    ldr     q2, [x0, #144]
+    ldr     q3, [x0, #208]
+    TRANSPOSE_4X4_S32 v0, v1, v2, v3, v4, v5, v6, v7
+    ldr     q4, [x0, #32]
+    ldr     q5, [x0, #96]
+    ldr     q6, [x0, #160]
+    ldr     q7, [x0, #224]
+    TRANSPOSE_4X4_S32 v4, v5, v6, v7, v10, v11, v12, v13
+    add     v28.4s, v0.4s, v7.4s
+    sub     v20.4s, v0.4s, v7.4s
+    add     v29.4s, v1.4s, v6.4s
+    sub     v21.4s, v1.4s, v6.4s
+    add     v30.4s, v2.4s, v5.4s
+    sub     v22.4s, v2.4s, v5.4s
+    add     v31.4s, v3.4s, v4.4s
+    sub     v23.4s, v3.4s, v4.4s
+
+    // Butterfly 8 on a[0..7] (v24..v31) -> c[0..3] in v0..v3, d[0..3] in v24..v27
+    add     v0.4s, v24.4s, v31.4s
+    sub     v24.4s, v24.4s, v31.4s
+    add     v1.4s, v25.4s, v30.4s
+    sub     v25.4s, v25.4s, v30.4s
+    add     v2.4s, v26.4s, v29.4s
+    sub     v26.4s, v26.4s, v29.4s
+    add     v3.4s, v27.4s, v28.4s
+    sub     v27.4s, v27.4s, v28.4s
+
+    // Butterfly 4 on c[0..3] -> e0,e1 (v4,v5), f0,f1 (v6,v7), g0,h1 (v0,v1)
+    add     v4.4s, v0.4s, v3.4s
+    sub     v6.4s, v0.4s, v3.4s
+    add     v5.4s, v1.4s, v2.4s
+    sub     v7.4s, v1.4s, v2.4s
+    add     v0.4s, v4.4s, v5.4s     // g0
+    sub     v1.4s, v4.4s, v5.4s     // h1
+
+    // even[0,2,4,6] (out 0,4,8,12) -> v28, v29, v30, v31
+    ldr     q2, [x13, #64]          // {83, 35, 35, -83}
+    srshl   v28.4s, v0.4s, v14.4s   // out 0
+    srshl   v30.4s, v1.4s, v14.4s   // out 8
+    mul     v3.4s, v6.4s, v2.s[0]
+    mul     v4.4s, v6.4s, v2.s[2]
+    mla     v3.4s, v7.4s, v2.s[1]
+    mla     v4.4s, v7.4s, v2.s[3]
+    srshl   v29.4s, v3.4s, v8.4s    // out 4
+    srshl   v31.4s, v4.4s, v8.4s    // out 12
+
+    // even[1,3,5,7] (out 2,6,10,14) from d[0..3] (v24..v27) -> v10..v13
+    ldp     q4, q5, [x13, #0]
+    ldp     q6, q7, [x13, #32]
+    mul     v0.4s, v24.4s, v4.s[0]
+    mul     v1.4s, v24.4s, v5.s[0]
+    mul     v2.4s, v24.4s, v6.s[0]
+    mul     v3.4s, v24.4s, v7.s[0]
+    mla     v0.4s, v25.4s, v4.s[1]
+    mla     v1.4s, v25.4s, v5.s[1]
+    mla     v2.4s, v25.4s, v6.s[1]
+    mla     v3.4s, v25.4s, v7.s[1]
+    mla     v0.4s, v26.4s, v4.s[2]
+    mla     v1.4s, v26.4s, v5.s[2]
+    mla     v2.4s, v26.4s, v6.s[2]
+    mla     v3.4s, v26.4s, v7.s[2]
+    mla     v0.4s, v27.4s, v4.s[3]
+    mla     v1.4s, v27.4s, v5.s[3]
+    mla     v2.4s, v27.4s, v6.s[3]
+    mla     v3.4s, v27.4s, v7.s[3]
+    srshl   v10.4s, v0.4s, v8.4s    // out 2
+    srshl   v11.4s, v1.4s, v8.4s    // out 6
+    srshl   v12.4s, v2.4s, v8.4s    // out 10
+    srshl   v13.4s, v3.4s, v8.4s    // out 14
+
+    // odd[0..3] (out 1,3,5,7) -> v0..v3; save v2,v3 into dead v24,v25
+    mov     x9, x12
+    DOT4_D8 x9, v0, v1, v2, v3
+    srshl   v0.4s, v0.4s, v8.4s
+    srshl   v1.4s, v1.4s, v8.4s
+    srshl   v24.4s, v2.4s, v8.4s
+    srshl   v25.4s, v3.4s, v8.4s
+
+    mov     v3.16b, v1.16b          // out 3
+    mov     v1.16b, v0.16b          // out 1
+    mov     v0.16b, v28.16b         // out 0
+    mov     v2.16b, v10.16b         // out 2
+    STORE_ROW16_BLOCK4 x1, 0
+
+    mov     v0.16b, v29.16b         // out 4
+    mov     v1.16b, v24.16b         // out 5
+    mov     v2.16b, v11.16b         // out 6
+    mov     v3.16b, v25.16b         // out 7
+    STORE_ROW16_BLOCK4 x1, 16
+
+    // odd[4..7] (out 9,11,13,15) -> v0..v3
+    DOT4_D8 x9, v0, v1, v2, v3
+    srshl   v0.4s, v0.4s, v8.4s
+    srshl   v1.4s, v1.4s, v8.4s
+    srshl   v24.4s, v2.4s, v8.4s
+    srshl   v25.4s, v3.4s, v8.4s
+
+    mov     v3.16b, v1.16b          // out 11
+    mov     v1.16b, v0.16b          // out 9
+    mov     v0.16b, v30.16b         // out 8
+    mov     v2.16b, v12.16b         // out 10
+    STORE_ROW16_BLOCK4 x1, 32
+
+    mov     v0.16b, v31.16b         // out 12
+    mov     v1.16b, v24.16b         // out 13
+    mov     v2.16b, v13.16b         // out 14
+    mov     v3.16b, v25.16b         // out 15
+    STORE_ROW16_BLOCK4 x1, 48
+
+    add     x0, x0, #256            // src += 4 * 16 int32_t
+    add     x1, x1, #256            // dst += 4 * 16 int32_t
+    subs    w3, w3, #4
+    b.ne    .Lrow16_loop
+
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
+    ret
+    .size svt_fwd_txfm_dct2_size16_row_asm, .-svt_fwd_txfm_dct2_size16_row_asm
+
     .section .note.GNU-stack,"",%progbits

@@ -216,8 +216,13 @@ typedef struct PictureControlSet {
     Byte         cdef_input_source[3]; // Input video
     uint16_t*    cdef_shadow_recon[3];
     uint16_t*    cdef_shadow_src[3];
+    size_t       cdef_shadow_recon_cap[3];
+    size_t       cdef_shadow_src_cap[3];
     uint16_t*    ccso_ext_rec_y;
     uint8_t*     ccso_ext_rec_y8; // the one of 8-bit encodes
+    size_t       ccso_ext_rec_y_cap;
+    size_t       ccso_ext_rec_y8_cap;
+    bool         ccso_ext_rec_valid;
     CcsoCtx      ccso_ctx; // persistent CCSO search state, grown on demand
     uint16_t*    dlf_shadow_recon[3];
     uint16_t*    dlf_shadow_src[3];

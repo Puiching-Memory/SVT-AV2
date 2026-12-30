@@ -93,8 +93,7 @@ void svt_aom_ccso_build_ext_rec_y(SequenceControlSet* scs, PictureControlSet* pc
     bool                     is_16bit = scs->static_config.encoder_bit_depth > SVT_EIGHT_BIT;
 
     if (!ccso_frame_enabled(av2cm) || !(scs->seq_header.cdef_level && pcs->ppcs->cdef_level)) {
-        pcs->ccso_ext_rec_y  = NULL;
-        pcs->ccso_ext_rec_y8 = NULL;
+        pcs->ccso_ext_rec_valid = false;
         return;
     }
 
@@ -112,7 +111,11 @@ void svt_aom_ccso_build_ext_rec_y(SequenceControlSet* scs, PictureControlSet* pc
         YV12_BUFFER_CONFIG luma_wrap; // the plane size only
         ccso_wrap_yv12(&luma_wrap, av2cm, no_buffers, 1, mi_cols, mi_rows);
         const size_t ext_size = sizeof(*pcs->ccso_ext_rec_y8) * (size_t)ext_stride * ext_height;
-        SVT_MALLOC_NO_CHECK(pcs->ccso_ext_rec_y8, ext_size);
+        if (pcs->ccso_ext_rec_y8_cap < ext_size) {
+            SVT_FREE(pcs->ccso_ext_rec_y8);
+            SVT_MALLOC_NO_CHECK(pcs->ccso_ext_rec_y8, ext_size);
+            pcs->ccso_ext_rec_y8_cap = ext_size;
+        }
         memset(pcs->ccso_ext_rec_y8, 0, ext_size);
 
         PictureBufferDesc* recon_pic;
@@ -125,6 +128,7 @@ void svt_aom_ccso_build_ext_rec_y(SequenceControlSet* scs, PictureControlSet* pc
                        width);
         }
         extend_ccso_border_lbd(&luma_wrap, pcs->ccso_ext_rec_y8, CCSO_PADDING_SIZE);
+        pcs->ccso_ext_rec_valid = true;
         return;
     }
 
@@ -132,7 +136,11 @@ void svt_aom_ccso_build_ext_rec_y(SequenceControlSet* scs, PictureControlSet* pc
     ccso_wrap_yv12(&luma_wrap, av2cm, pcs->cdef_shadow_recon, 1, mi_cols, mi_rows);
 
     const size_t ext_size = sizeof(*pcs->ccso_ext_rec_y) * (size_t)ext_stride * ext_height;
-    SVT_MALLOC_NO_CHECK(pcs->ccso_ext_rec_y, ext_size);
+    if (pcs->ccso_ext_rec_y_cap < ext_size) {
+        SVT_FREE(pcs->ccso_ext_rec_y);
+        SVT_MALLOC_NO_CHECK(pcs->ccso_ext_rec_y, ext_size);
+        pcs->ccso_ext_rec_y_cap = ext_size;
+    }
     memset(pcs->ccso_ext_rec_y, 0, ext_size);
 
     const uint16_t* rec_y = pcs->cdef_shadow_recon[AVM_PLANE_Y];
@@ -142,14 +150,20 @@ void svt_aom_ccso_build_ext_rec_y(SequenceControlSet* scs, PictureControlSet* pc
         }
     }
     extend_ccso_border(&luma_wrap, pcs->ccso_ext_rec_y, CCSO_PADDING_SIZE);
+    pcs->ccso_ext_rec_valid = true;
 }
 
 void svt_aom_ccso_free_ext_rec_y(PictureControlSet* pcs) {
-    SVT_FREE(pcs->ccso_ext_rec_y);
-    SVT_FREE(pcs->ccso_ext_rec_y8);
+    // Buffer persists on the pooled PCS until svt_aom_ccso_free_pcs_buffers().
+    pcs->ccso_ext_rec_valid = false;
 }
 
 void svt_aom_ccso_free_pcs_buffers(PictureControlSet* pcs) {
+    SVT_FREE(pcs->ccso_ext_rec_y);
+    SVT_FREE(pcs->ccso_ext_rec_y8);
+    pcs->ccso_ext_rec_y_cap  = 0;
+    pcs->ccso_ext_rec_y8_cap = 0;
+    pcs->ccso_ext_rec_valid  = false;
     svt_ccso_ctx_free(&pcs->ccso_ctx);
     svt_aom_ccso_free_frame_info(&pcs->avm_ref_buf.ccso_info);
 }
@@ -165,7 +179,8 @@ void svt_av2_ccso_search_and_frame(SequenceControlSet* scs, PictureControlSet* p
     AV2_COMMON*              av2cm    = ppcs->av2_cm;
     FrameHeader*             frm_hdr  = &ppcs->frm_hdr;
     bool                     is_16bit = scs->static_config.encoder_bit_depth > SVT_EIGHT_BIT;
-    const bool               has_ext  = is_16bit ? pcs->ccso_ext_rec_y != NULL : pcs->ccso_ext_rec_y8 != NULL;
+    const bool               has_ext  = pcs->ccso_ext_rec_valid &&
+        (is_16bit ? pcs->ccso_ext_rec_y != NULL : pcs->ccso_ext_rec_y8 != NULL);
 
     if (!ccso_frame_enabled(av2cm) || !has_ext) {
         // CCSO not enabled for this frame and so later frames must not reuse its filters

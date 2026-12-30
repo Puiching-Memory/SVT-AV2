@@ -1842,6 +1842,13 @@ static inline void dist_wtd_convolve_y_8tap_avg_neon_dotprod(const uint8_t* src_
     }
 }
 
+extern void svt_jnt_convolve_y_6tap_asm(const uint8_t* src, int src_stride, uint16_t* conv_dst, int conv_stride,
+                                        uint8_t* dst8, int dst8_stride, int w, int h, const int16_t* y_filter, int mode,
+                                        uint32_t fwd_bck_packed);
+extern void svt_jnt_convolve_y_8tap_asm(const uint8_t* src, int src_stride, uint16_t* conv_dst, int conv_stride,
+                                        uint8_t* dst8, int dst8_stride, int w, int h, const int16_t* y_filter, int mode,
+                                        uint32_t fwd_bck_packed);
+
 void svt_av2_jnt_convolve_y_neon_dotprod(const uint8_t* src, int32_t src_stride, uint8_t* dst8, int32_t dst8_stride,
                                          int32_t w, int32_t h, const SV1_InterpFilterParams* filter_params_x,
                                          const SV1_InterpFilterParams* filter_params_y, const int32_t subpel_x_qn,
@@ -1867,8 +1874,9 @@ void svt_av2_jnt_convolve_y_neon_dotprod(const uint8_t* src, int32_t src_stride,
     }
 
     const int16_t* y_filter_ptr = av1_get_interp_filter_subpel_kernel(*filter_params_y, subpel_y_qn & SUBPEL_MASK);
+    const int      y_taps       = get_filter_tap(filter_params_y, subpel_y_qn);
 
-    if (get_filter_tap(filter_params_y, subpel_y_qn) <= 4) {
+    if (y_taps <= 4) {
         if (conv_params->do_average) {
             if (UNLIKELY(conv_params->use_jnt_comp_avg)) {
                 dist_wtd_convolve_y_4tap_dist_wtd_avg_neon_dotprod(
@@ -1879,6 +1887,35 @@ void svt_av2_jnt_convolve_y_neon_dotprod(const uint8_t* src, int32_t src_stride,
             }
         } else {
             dist_wtd_convolve_y_4tap_neon_dotprod(src - src_stride, src_stride, w, h, y_filter_ptr, conv_params);
+        }
+    } else if (w >= 8 && (w & 7) == 0 && (h & 3) == 0) {
+        const int      mode = conv_params->do_average ? (conv_params->use_jnt_comp_avg ? 2 : 1) : 0;
+        const uint32_t fwd_bck_packed = ((uint32_t)(uint16_t)conv_params->fwd_offset) |
+            (((uint32_t)(uint16_t)conv_params->bck_offset) << 16);
+        if (y_taps <= 6) {
+            svt_jnt_convolve_y_6tap_asm(src - 2 * src_stride,
+                                        src_stride,
+                                        conv_params->dst,
+                                        conv_params->dst_stride,
+                                        dst8,
+                                        dst8_stride,
+                                        w,
+                                        h,
+                                        y_filter_ptr,
+                                        mode,
+                                        fwd_bck_packed);
+        } else {
+            svt_jnt_convolve_y_8tap_asm(src - 3 * src_stride,
+                                        src_stride,
+                                        conv_params->dst,
+                                        conv_params->dst_stride,
+                                        dst8,
+                                        dst8_stride,
+                                        w,
+                                        h,
+                                        y_filter_ptr,
+                                        mode,
+                                        fwd_bck_packed);
         }
     } else {
         if (conv_params->do_average) {
