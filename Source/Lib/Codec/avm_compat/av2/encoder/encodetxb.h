@@ -80,6 +80,9 @@ extern "C" {
 int av2_cost_coeffs_txb(const AV2_COMMON* cm, const MACROBLOCK* x, const int plane, const int block,
                         const TX_SIZE tx_size, const TX_TYPE tx_type, const CctxType cctx_type,
                         const TXB_CTX* const txb_ctx, int reduced_tx_set_used);
+int av2_cost_coeffs_txb_fast(const AV2_COMMON* cm, const MACROBLOCK* x, const int plane, const int block,
+                             const TX_SIZE tx_size, const TX_TYPE tx_type, const CctxType cctx_type,
+                             const TXB_CTX* const txb_ctx, int reduced_tx_set_used);
 
 /*!\brief Write quantized coefficients in a transform block into bitstream using
  * entropy coding.

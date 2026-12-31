@@ -13,7 +13,7 @@
 #define LOW_8x8_DIST_VAR_TH 25000
 #define HIGH_8x8_DIST_VAR_TH 50000
 #define MAX_LDP0_LVL 8 // Max supported ldp0 levels
-#define MAX_INTRA_LEVEL 5
+#define MAX_INTRA_LEVEL 7
 
 // Some MD heuristics were tuned against the legacy 0..63 QP scale. Normalize EXTQUANT qindex to
 // the 8-bit qindex domain before using qindex / 4 as a legacy-QP approximation.
@@ -1836,8 +1836,10 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
         assert(0);
         break;
     }
-    // Set the Multi-Pass PD level (M2: off for SC only)
-    if (enc_mode <= ENC_M0 || (sc_class1 && enc_mode <= ENC_M2)) {
+    // Set the Multi-Pass PD level: 1-pass MD on M8-M10 non-base and M11-M12 all inter
+    // (matches/beats 2-pass speed while giving -2..3% better BD-rate to fund fast pruning).
+    if (enc_mode <= ENC_M0 || (sc_class1 && enc_mode <= ENC_M2) ||
+        (!is_islice && !sc_class1 && ((enc_mode >= ENC_M8 && !is_base) || enc_mode >= ENC_M11))) {
         pcs->multi_pass_pd_level = MULTI_PASS_PD_OFF;
     } else {
         pcs->multi_pass_pd_level = MULTI_PASS_PD_ON;
@@ -3004,7 +3006,9 @@ static void set_depth_removal_level_controls(PictureControlSet* pcs, ModeDecisio
 
             depth_removal_ctrls->disallow_below_32x32 = (((sb_width % 32) == 0 || (sb_width % 32) > 16) &&
                                                          ((sb_height % 32) == 0 || (sb_height % 32) > 16))
-                ? (depth_removal_ctrls->disallow_below_32x32 || cost_32x32 < disallow_below_32x32_cost_th ||
+                ? (depth_removal_ctrls->disallow_below_32x32 ||
+                   (pcs->slice_type != I_SLICE && pcs->enc_mode >= ENC_M12 && pcs->ppcs->is_highest_layer) ||
+                   cost_32x32 < disallow_below_32x32_cost_th ||
                    (dev_32x32_to_16x16 < dev_32x32_to_16x16_th && dev_32x32_to_8x8 < dev_32x32_to_8x8_th))
                 : 0;
 
@@ -3012,9 +3016,11 @@ static void set_depth_removal_level_controls(PictureControlSet* pcs, ModeDecisio
             // picture edge if the SB width/height is <=8 (to ensure that there is a conformant block to encode
             // for those dimensions). Use the SB width/height so that 8x8 can still be skipped for all complete
             // SBs and used only for the incomplete blocks that require 8x8 for conformance.
+            const bool force_no_8x8 = pcs->slice_type != I_SLICE &&
+                ((pcs->enc_mode >= ENC_M8 && pcs->temporal_layer_index > 0) || pcs->enc_mode >= ENC_M11);
             depth_removal_ctrls->disallow_below_16x16 = (!dimensions_require_8x8(sb_width, sb_height))
-                ? (depth_removal_ctrls->disallow_below_16x16 || cost_16x16 < disallow_below_16x16_cost_th ||
-                   dev_16x16_to_8x8 < dev_16x16_to_8x8_th)
+                ? (depth_removal_ctrls->disallow_below_16x16 || force_no_8x8 ||
+                   cost_16x16 < disallow_below_16x16_cost_th || dev_16x16_to_8x8 < dev_16x16_to_8x8_th)
                 : 0;
 
             if (disallow_4x4_cost_th_multiplier) {
@@ -3183,6 +3189,20 @@ static void md_subpel_me_controls(ModeDecisionContext* ctx, uint8_t md_subpel_me
     case 6:
         md_subpel_me_ctrls->enabled               = 1;
         md_subpel_me_ctrls->subpel_search_type    = USE_4_TAPS;
+        md_subpel_me_ctrls->subpel_iters_per_step = 1;
+        md_subpel_me_ctrls->max_precision         = HALF_PEL;
+        md_subpel_me_ctrls->skip_pruned_refs      = 1;
+        break;
+    case 7:
+        md_subpel_me_ctrls->enabled               = 1;
+        md_subpel_me_ctrls->subpel_search_type    = USE_2_TAPS;
+        md_subpel_me_ctrls->subpel_iters_per_step = 1;
+        md_subpel_me_ctrls->max_precision         = QUARTER_PEL;
+        md_subpel_me_ctrls->skip_pruned_refs      = 1;
+        break;
+    case 8:
+        md_subpel_me_ctrls->enabled               = 1;
+        md_subpel_me_ctrls->subpel_search_type    = USE_2_TAPS;
         md_subpel_me_ctrls->subpel_iters_per_step = 1;
         md_subpel_me_ctrls->max_precision         = HALF_PEL;
         md_subpel_me_ctrls->skip_pruned_refs      = 1;
@@ -5804,7 +5824,9 @@ static void set_rate_est_ctrls(ModeDecisionContext* ctx, uint8_t rate_est_level)
         break;
     }
 #if USE_AV2_RDOQ
-    ctrls->update_skip_ctx_dc_sign_ctx = 1;
+    if (ctx->rdoq_ctrls.enabled) {
+        ctrls->update_skip_ctx_dc_sign_ctx = 1;
+    }
 #endif
 }
 
@@ -5877,6 +5899,18 @@ static void set_intra_ctrls(PictureControlSet* pcs, ModeDecisionContext* ctx, ui
         ctrls->intra_mode_end          = SMOOTH_H_PRED;
         ctrls->angular_pred_level      = 4;
         ctrls->tpl_no_intra_ang_off_th = 30;
+        break;
+    case 4: // Base 8 directional modes (no angle deltas) for fast keyframes
+        ctrls->enable_intra            = 1;
+        ctrls->intra_mode_end          = SMOOTH_H_PRED;
+        ctrls->angular_pred_level      = 3;
+        ctrls->tpl_no_intra_ang_off_th = 0;
+        break;
+    case 5: // Non-directional intra (DC + SMOOTH) for fast inter base anchors
+        ctrls->enable_intra            = 1;
+        ctrls->intra_mode_end          = SMOOTH_H_PRED;
+        ctrls->angular_pred_level      = 0;
+        ctrls->tpl_no_intra_ang_off_th = 0;
         break;
     case MAX_INTRA_LEVEL - 1: // DC only (PD0)
         ctrls->enable_intra            = 1;
@@ -6400,10 +6434,10 @@ void set_partition_ctrls(const PictureControlSet* pcs, PartitionCtrls* ctrls, ui
         ctrls->enable_4xN_blocks               = 0;
         ctrls->max_pb_aspect_ratio             = 4;
         ctrls->bslice_4xN_level                = 0;
-        ctrls->current_depth_split_cost_th     = 50;
-        ctrls->current_depth_early_exit_th     = 0;
-        ctrls->parent_depth_split_cost_th      = 50;
-        ctrls->parent_depth_early_exit_th      = 0;
+        ctrls->current_depth_split_cost_th     = 30;
+        ctrls->current_depth_early_exit_th     = 900;
+        ctrls->parent_depth_split_cost_th      = 30;
+        ctrls->parent_depth_early_exit_th      = 900;
         ctrls->H_vs_V_split_rate_th            = 0;
         ctrls->pd0_leaf_zero_res               = 1;
         ctrls->ext_part_rate_th                = 0;
@@ -6423,12 +6457,12 @@ void set_partition_ctrls(const PictureControlSet* pcs, PartitionCtrls* ctrls, ui
         ctrls->prune_part_3_with_rect          = 0;
         ctrls->prune_part_3_rect_loss_margin   = -1;
         ctrls->ext_recur_depth_level           = 0;
-        ctrls->dist_exit_th                    = 300;
-        ctrls->rate_exit_th                    = 3000;
+        ctrls->dist_exit_th                    = 500;
+        ctrls->rate_exit_th                    = 4500;
         ctrls->use_split_only                  = 1;
-        ctrls->part_rate_vs_none_rate_th       = 200;
+        ctrls->part_rate_vs_none_rate_th       = 350;
         ctrls->part_rate_vs_none_rate_th_tip   = 15;
-        ctrls->skip_breakout                   = 2;
+        ctrls->skip_breakout                   = 1;
         ctrls->skip_breakout_split             = 1;
         break;
     case 1:
@@ -6808,9 +6842,16 @@ void svt_aom_sig_deriv_enc_dec_default(PictureControlSet* pcs, ModeDecisionConte
         ctx->part_ctrls.ext_recur_depth_level = 0;
     }
     svt_aom_set_nic_controls(ctx, pd_pass == PD_PASS_0 ? 11 : pcs->nic_level);
-    if (pcs->slice_type != I_SLICE && pd_pass != PD_PASS_0 &&
-        ((enc_mode >= ENC_M8 && !anchor) || enc_mode >= ENC_M11)) {
-        ctx->nic_ctrls.md_staging_mode = MD_STAGING_MODE_0;
+    if (pcs->slice_type != I_SLICE) {
+        if (pd_pass == PD_PASS_0 && enc_mode >= ENC_M8) {
+            ctx->nic_ctrls.md_staging_mode            = MD_STAGING_MODE_0;
+            ctx->nic_ctrls.pruning_ctrls.mds1_class_th = 0;
+        } else if (pd_pass != PD_PASS_0) {
+            if (enc_mode >= ENC_M8) {
+                ctx->nic_ctrls.md_staging_mode = MD_STAGING_MODE_0;
+                ctx->nic_ctrls.pruning_ctrls.mds1_class_th = (enc_mode >= ENC_M11) ? 0 : 20;
+            }
+        }
     }
 
     svt_aom_set_txt_controls(ctx, pd_pass == PD_PASS_0 ? 0 : pcs->txt_level, encoder_bit_depth);
@@ -6838,9 +6879,18 @@ void svt_aom_sig_deriv_enc_dec_default(PictureControlSet* pcs, ModeDecisionConte
 
     ctx->reduce_comp_refs_near_near = !(enc_mode <= ENC_M0);
     ctx->reduce_max_drl_refmvs      = !(enc_mode <= ENC_MR);
+    ctx->disable_compound_refs      = (pd_pass == PD_PASS_0 && pcs->slice_type != I_SLICE && enc_mode >= ENC_M8);
     if (pd_pass == PD_PASS_1 && enc_mode >= ENC_M5) {
-        ctx->near_drl_cap      = 3;
-        ctx->near_near_drl_cap = 2;
+        if (enc_mode >= ENC_M10) {
+            ctx->near_drl_cap      = 1;
+            ctx->near_near_drl_cap = 1;
+        } else if (enc_mode >= ENC_M8) {
+            ctx->near_drl_cap      = 2;
+            ctx->near_near_drl_cap = 1;
+        } else {
+            ctx->near_drl_cap      = 3;
+            ctx->near_near_drl_cap = 2;
+        }
     } else {
         ctx->near_drl_cap      = 0;
         ctx->near_near_drl_cap = 0;
@@ -6898,16 +6948,13 @@ void svt_aom_sig_deriv_enc_dec_default(PictureControlSet* pcs, ModeDecisionConte
     }
     if (pd_pass != PD_PASS_0 && pcs->slice_type != I_SLICE) {
         if (enc_mode == ENC_M5 || enc_mode == ENC_M6) {
-            // Anchor frames retain eight-tap, eighth-pel refinement. Other
-            // references keep eighth-pel precision with four taps. Non-reference
-            // frames stop at quarter-pel after one iteration per step.
             me_subpel_level = anchor ? 2 : (ppcs->is_ref ? 3 : 5);
-        } else if (enc_mode == ENC_M7 || enc_mode == ENC_M8) {
-            me_subpel_level = anchor ? 4 : (ppcs->is_ref ? 5 : 6);
-        } else if (enc_mode == ENC_M9 || enc_mode == ENC_M10) {
-            me_subpel_level = anchor ? 4 : 6;
+        } else if (enc_mode == ENC_M7) {
+            me_subpel_level = anchor ? 4 : (ppcs->is_ref ? 7 : 8);
+        } else if (enc_mode == ENC_M8) {
+            me_subpel_level = anchor ? 7 : 8;
         } else {
-            me_subpel_level = 6;
+            me_subpel_level = 8;
         }
     }
     md_subpel_me_controls(ctx, me_subpel_level);
@@ -6919,13 +6966,15 @@ void svt_aom_sig_deriv_enc_dec_default(PictureControlSet* pcs, ModeDecisionConte
         pme_subpel_level = 2;
     }
     md_subpel_pme_controls(ctx, pme_subpel_level);
-    uint8_t rate_est_level = pcs->rate_est_level;
+    uint8_t rate_est_level = (pd_pass == PD_PASS_0 && enc_mode >= ENC_M6) ? 4 : pcs->rate_est_level;
     set_rate_est_ctrls(ctx, rate_est_level);
 
     ctx->approx_inter_rate = pcs->approx_inter_rate;
     ctx->shut_fast_rate    = false;
 
-    uint8_t intra_level                = pd_pass == PD_PASS_0 ? MAX_INTRA_LEVEL - 1 : pcs->intra_level;
+    uint8_t intra_level = (pd_pass == PD_PASS_0 && pcs->slice_type != I_SLICE && enc_mode >= ENC_M8 && !anchor)
+        ? 0
+        : (pd_pass == PD_PASS_0 ? MAX_INTRA_LEVEL - 1 : pcs->intra_level);
     uint8_t dist_based_ang_intra_level = pcs->dist_based_ang_intra_level;
     set_intra_ctrls(pcs, ctx, intra_level, dist_based_ang_intra_level);
 
@@ -7071,6 +7120,7 @@ void svt_aom_sig_deriv_enc_dec_allintra(PictureControlSet* pcs, ModeDecisionCont
     ctx->new_near_injection  = 0;
     ctx->near_drl_cap        = 0;
     ctx->near_near_drl_cap   = 0;
+    ctx->disable_compound_refs = false;
     ctx->tip_injection       = 0;
     svt_aom_set_wm_controls(ctx, 0, pcs->temporal_layer_index);
     svt_aom_set_cwp_controls(ctx, 0);
@@ -7547,6 +7597,17 @@ void svt_aom_sig_deriv_mode_decision_config_default(SequenceControlSet* scs, Pic
 
     svt_aom_get_intra_mode_levels_default(
         enc_mode, is_base, is_not_last_layer, sc_class1, &intra_level, &dist_based_ang_intra_level);
+    if (!sc_class1 && enc_mode >= ENC_M8) {
+        if (is_islice) {
+            dist_based_ang_intra_level = 1;
+            if (enc_mode >= ENC_M10) {
+                intra_level = 4; // 8 base directional modes only (skip 48 sub-angle deltas)
+            }
+        } else if (is_base) {
+            dist_based_ang_intra_level = 1;
+            intra_level                = (enc_mode >= ENC_M11) ? 5 : 3;
+        }
+    }
 
     pcs->intra_level                = intra_level;
     pcs->dist_based_ang_intra_level = dist_based_ang_intra_level;
@@ -7607,10 +7668,8 @@ void svt_aom_sig_deriv_mode_decision_config_default(SequenceControlSet* scs, Pic
         pcs->rate_est_level = 1;
     } else if (enc_mode <= ENC_M10) {
         pcs->rate_est_level = 3;
-    } else if (enc_mode <= ENC_M11) {
-        pcs->rate_est_level = 4;
     } else {
-        pcs->rate_est_level = 0;
+        pcs->rate_est_level = 4;
     }
 
     // Set the level the interpolation search
@@ -7706,7 +7765,7 @@ void svt_aom_sig_deriv_mode_decision_config_default(SequenceControlSet* scs, Pic
     // Set the level for MD ME refinement
     if (enc_mode <= ENC_M0) {
         pcs->md_me_refinement_level = 1;
-    } else if (enc_mode <= ENC_M9) {
+    } else if (enc_mode <= ENC_M7) {
         pcs->md_me_refinement_level = 3;
     } else {
         pcs->md_me_refinement_level = 0;
@@ -7819,6 +7878,9 @@ void svt_aom_sig_deriv_mode_decision_config_default(SequenceControlSet* scs, Pic
         }
 
         dlf_level = get_dlf_level_default(pcs, dlf_enc_mode, is_not_last_layer, (pcs->temporal_layer_index == 0));
+        if (enc_mode >= ENC_M12 && !is_base) {
+            dlf_level = 0;
+        }
     }
     svt_aom_set_dlf_controls(pcs->ppcs, dlf_level);
 }

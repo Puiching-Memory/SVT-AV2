@@ -777,9 +777,7 @@ static void update_b(PictureControlSet* pcs, EncDecContext* ctx, BlkStruct* blk_
     ctx->tot_total_rate += blk_ptr->total_rate;
 
     // If needed, copy recon and qcoeffs from MD buffers to EC buffers and update coeff-related CDFs
-    if (md_ctx->bypass_encdec && !(md_ctx->fixed_partition) &&
-        !(pcs->ppcs->av2_cm->seq_params.enable_cfl_intra || pcs->ppcs->av2_cm->seq_params.enable_mhccp ||
-          pcs->ppcs->av2_cm->seq_params.enable_mrls)) {
+    if (md_ctx->bypass_encdec && !(md_ctx->fixed_partition) && !svt_av2_need_md_recon_pic(pcs, md_ctx)) {
         copy_recon(pcs, md_ctx, blk_ptr, !chroma_tree);
     }
 

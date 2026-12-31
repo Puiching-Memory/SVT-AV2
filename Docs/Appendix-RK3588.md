@@ -293,6 +293,52 @@ with `-DSVT_AV2_DOTPROD_ASM=OFF -DENABLE_ARM_CRC32=OFF`.
      - `M12`: disables TPL and CDEF, `dlf=base?4:0`, `me_sa=8×1`, `drem=14/15`
        (47.5–48.4 fps motion/detail, 90 fps surveillance).
 
+5. **MD/TX Engine Hot-Path Optimization, NEON Half-Pel Bilinear MDS0 &
+   Real-Time Pareto Upgrade** (`product_coding_loop.c`, `mode_decision.h/.c`,
+   `tx_loop.c`, `enc_inter_prediction.c`, `enc_mode_config.c`, `coding_loop.c`,
+   `md_process.h`, `avm_compat/av2/common/convolve2.c`,
+   `avm_compat/av2/encoder/{block.h,encodemb.c,encodetxb.h,encodetxb.c}`):
+   - **Zero-loss C MD/TX engine cleanup**:
+     - Skips scratch neighbor-array copy & bank snapshot on forced partitions,
+       tracks `last_dirty_partition`, guards `svt_aom_intra_win_stage_luma*`
+       on `enable_intra || inter_intra_comp_ctrls.enabled`, skips
+       `save_recon_to_blk_na` and 16 KB `coeff_tmp` + 4 KB `recon_tmp`
+       `memcpy`s in `PD_PASS_0` when no recon-reading tool is active, skips
+       `warp_param_stack` copy when `!wm_ctrls.enabled`, and reuses
+       `cand_bf->pred` directly for zero-coeff inter recon (CCTX-guarded) and
+       `pred_sse` for zero-coeff `no_tx_split` planes.
+     - Removes `SVT_FACADE_COLD` and adds `w == 24` (`16+8`) and `w == 12`
+       (`8+4`) split fast paths in `convolve2.c`.
+     - **Parseval Zero-ITX in `PD_PASS_0`**: for interior inter blocks with no
+       recon-reading tools (`!enable_intra && !md_allow_intrabc && !bawp &&
+       !inter_intra`), runs `av2_encode_sb` with `DRY_RUN_NORMAL` (skipping
+       `av2_inverse_transform_block_px` and `copy_cand_pred_to_cand_recon`),
+       accumulates NEON `svt_av2_block_error` `(ssz - err)` into
+       `svt_tx_dist_delta_q4` using exact `MAX_TX_SCALE - av2_get_tx_scale`,
+       and bypasses spatial `md_full_dist(src, recon)`.
+     - **UV-only `MDS3` inter prediction**: reuses exact integer-pel luma
+       prediction already computed in `MDS0` so `MDS3` only predicts chroma
+       (or skips prediction altogether when `!xd->is_chroma_ref`).
+     - **ARM64 NEON 2-tap bilinear `MDS0` inter predictor**
+       (`enc_inter_prediction.c`): fast 2-tap NEON `mds0_bilinear_plane_lbd`
+       with dedicated single-instruction `vrhaddq_u8` half-pel fast paths
+       (`sx==8,sy==0`, `sx==0,sy==8`, `sx==8,sy==8`) and 32 B-unrolled
+       integer-pel copies.
+   - **Targeted RD-break-even pruning & fast-tier retuning (`M6–M12`)**:
+     - Wires the previously unused `tx_shortcut` RD-break-even zero-block skip
+       and `MDS0` low-residual early exit (`early_bits = 2` on `M6–M10`, `3`
+       on `M11–M12`), plus an accurate 1-register context `av2_cost_coeffs_txb_fast`
+       estimator for `coeff_rate_est_lvl >= 2`.
+     - Enables single-pass MD (`MULTI_PASS_PD_OFF`) on non-base frames for
+       `M8–M10` and all inter frames for `M11–M12` (improving BD-rate by
+       `−2%` to `−3%` while adding `+4%–7%` speed), paired with `USE_2_TAPS`
+       subpel ME (`M7–M12`), edge-guarded `NO_8X8` (`M8–M10` non-base,
+       `M11–M12` all inter) and `NO_16X16` (`M12` non-ref), tightened
+       `set_partition_ctrls case 0` breakout thresholds, and **56-angle
+       directional intra pruning** (`MAX_INTRA_LEVEL 7`, `case 4` 8-angle
+       keyframes on `M10–M12`, `case 5` DC+SMOOTH inter base on `M11–M12`,
+       eliminating `dr_idif_dotprod` from top `M12` hotspots).
+
 ## Hand-written AArch64 assembly kernels (100% bit-exact)
 
 Every assembly kernel below is bit-for-bit identical to its scalar C reference
@@ -598,6 +644,42 @@ Key Pareto shifts achieved on real RK3588 hardware:
 - **Ultra-fast tiers (`M11–M12`)**: `M11` (`41.12 / 39.58 / 76.85 fps`) cuts
   BD-rate by **`−24.9%`** (beating old `M10`'s BD-rate at 40+ fps), and `M12`
   reaches **`48.41 / 47.54 / 90.03 fps`** with **`−14.0%`** better BD-rate.
+
+### Clean idle RK3588 benchmark: Engine Hot-Path, NEON Bilinear MDS0 & 4-Codec Fair Comparison
+
+Clean idle RK3588 benchmark (1280×720 8-bit I420, 100 frames, CRF 140 for
+speed; 65 frames, 4–5 CRF points, decoded-pixel PCHIP YUV BD-rate vs
+`x265 medium = 0.0%`; all four encoders compiled with identical **Clang 18.1.3
++ LLD + Full-LTO + RK3588 2-Stage PGO + ARMv8.2 DotProd NEON** and `--tune
+psnr / --tune 1`, `--keyint 250`). **All 109/109 SVT-AV2 bitstreams (`104`
+720p `M5–M12` + `5` non-32-aligned `640×360` edge tests) decoded with 0 errors
+on official `avmdec v1.0.0`**:
+
+| Preset | Previous `routeB` H-FPS (`det / mot / surv`) | **New RK3588 H-FPS (`det / mot / surv`)** | Speed Gain | Previous YUV BD-rate vs `x265 med` | **New YUV BD-rate vs `x265 med`** | Per-Clip New BD-rate (`det / mot / surv`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **M5** | `11.0` (`7.9 / 10.7 / 18.6`) | **`10.8`** (`7.7 / 10.7 / 18.3`) | −1.8% | `−35.19%` | **`−35.43%`** *(−0.32% vs old M5)* | `−27.3% / −25.9% / −53.1%` |
+| **M6** | `15.4` (`12.2 / 13.4 / 26.3`) | **`16.0`** (`13.0 / 13.7 / 27.0`) | **+3.9%** | `−27.85%` | **`−27.59%`** | `−16.9% / −14.2% / −51.7%` |
+| **M7** | `22.7` (`17.1 / 20.2 / 41.0`) | **`24.7`** (`19.1 / 21.8 / 43.1`) | **+8.8%** | `−21.22%` | **`−20.77%`** | `−6.0% / −8.4% / −47.9%` |
+| **M8** | `32.1` (`25.5 / 27.0 / 58.5`) | **`44.6`** (`35.5 / 36.7 / 85.4`) | **+38.9%** | `−12.60%` | **`−9.56%`** | `+11.7% / +4.7% / −45.1%` |
+| **M9** | `37.1` (`29.5 / 30.9 / 69.1`) | **`50.5`** (`40.2 / 41.6 / 95.3`) | **+36.1%** | `−8.21%` | **`−5.71%`** | `+15.9% / +9.3% / −42.3%` |
+| **M10** | `42.1` (`34.2 / 35.3 / 73.0`) | **`54.8`** (`44.2 / 45.7 / 97.6`) | **+30.2%** | `−0.92%` | **`+1.83%`** | `+27.7% / +19.2% / −41.4%` |
+| **M11** | `46.7` (`37.8 / 40.3 / 77.1`) | **`68.6`** (`57.9 / 56.9 / 112.4`) | **+46.9%** | `+13.46%` | **`+16.45%`** | `+46.1% / +39.1% / −35.9%` |
+| **M12** | `56.5` (`47.5 / 48.5 / 87.3`) | **`88.8`** (`75.9 / 74.2 / 140.0`) | **+57.2%** | `+36.91%` | **`+46.30%`** | `+93.2% / +77.3% / −31.5%` |
+
+Matched-speed highlights against `SVT-AV1 v4.3.1`, `x265`, and `x264` on the
+same RK3588:
+- **Flagship compression (`~11–16 fps`)**: `SVT-AV2 M5` (`10.8 fps`, `−35.4%`)
+  beats `SVT-AV1 p4` (`14.9 fps`, `−30.2%`), `x265 slow` (`13.6 fps`, `−9.9%`),
+  and `x264 veryslow` (`15.1 fps`, `+11.8%`) by wide margins.
+- **Super-real-time (`~45 fps`, >35 fps on every clip)**: `SVT-AV2 M8`
+  (`44.6 fps`, **`−9.56%`**) now **beats `SVT-AV1 v4.3.1 p8`** (`46.1 fps`,
+  `−8.05%`) on 3-clip BD-rate (and beats it on both `motion` and `surv`),
+  matches `x265 slow` compression at **3.3× its speed**, and beats `x265
+  medium` (`34.4 fps`, `0.00%`) by **+30% faster and −9.6% lower bitrate**.
+- **High-speed (`50–89 fps`)**: `SVT-AV2 M11` (`68.6 fps`, `+16.45%`) beats
+  both `x265 superfast` (`63.6 fps`, `+18.92%`) and `x264 medium` (`70.9 fps`,
+  `+25.36%`) on speed/quality, while `SVT-AV2 M12` reaches **`88.8 fps`**
+  (`75.9 / 74.2 / 140.0 fps`), matching `x265 ultrafast` (`89.3 fps`).
 
 ## Unit test verification
 

@@ -1727,10 +1727,22 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
     const int32_t is_inter = is_inter_mode(cand->mbmi.mode) || is_intrabc_block(&cand->mbmi, xd->tree_type);
     cand_bf->full_dist     = 0;
     mbmi->skip_txfm[xd->tree_type == CHROMA_PART] = 0;
-    // The prediction is in cand_bf->pred, only IFS, chroma and a luma built without optical flow predict again
+    // The prediction is in cand_bf->pred; rebuild exact 8-tap luma whenever MDS0 used fast bilinear
+    // (always in PD_PASS_1 so coded recon matches decoder; in PD_PASS_0 on M6+ keep bilinear for speed).
+    // When luma prediction from MDS0 is already exact (integer-pel or non-bilinear), only predict chroma in MDS3.
     if (is_inter_mode(cand->mbmi.mode)) {
-        if (ctx->mds_do_ifs || ctx->mds_do_chroma || (cand_bf->pred_without_opfl && !ctx->mds_skip_opfl)) {
+        const bool rebuild_fast_mds0 = cand_bf->pred_fast_mds0 &&
+            (ctx->pd_pass != PD_PASS_0 || pcs->enc_mode <= ENC_M5);
+        const bool need_luma_pred = ctx->mds_do_ifs || (cand_bf->pred_without_opfl && !ctx->mds_skip_opfl) ||
+            rebuild_fast_mds0;
+        const bool need_chroma_pred = ctx->mds_do_chroma && xd->is_chroma_ref;
+        if (need_luma_pred || need_chroma_pred) {
+            const bool uv_only = !need_luma_pred && need_chroma_pred && !ctx->hbd_md && !mbmi->refinemv_flag &&
+                !mbmi->bawp_flag[0] && !is_tip_ref_frame(mbmi->ref_frame[0]) &&
+                !is_intrabc_block(&cand->mbmi, xd->tree_type) && !is_interintra_pred(mbmi);
+            ctx->uv_inter_comp_only = uv_only;
             product_prediction_fun_table[1](ctx->hbd_md, ctx, pcs, cand_bf);
+            ctx->uv_inter_comp_only = false;
         }
     } else if (ctx->mds_do_chroma) {
         ctx->uv_intra_comp_only = true;
@@ -1742,6 +1754,115 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
     cand_bf->y_has_coeff = false;
     cand_bf->u_has_coeff = false;
     cand_bf->v_has_coeff = false;
+
+    const BLOCK_SIZE plane_bsize_uv = get_mb_plane_block_size(
+        xd, xd->mi[0], 1, xd->plane[1].subsampling_x, xd->plane[1].subsampling_y);
+    const int blk_width_uv  = plane_bsize_uv == BLOCK_INVALID ? 0 : block_size_wide[plane_bsize_uv];
+    const int blk_height_uv = plane_bsize_uv == BLOCK_INVALID ? 0 : block_size_high[plane_bsize_uv];
+    const bool has_uv_eval  = ctx->mds_do_chroma && ctx->has_uv && xd->is_chroma_ref && blk_width_uv;
+    const bool bawp_uv_mod  = is_inter && ctx->mds_do_chroma && ctx->bawp_ctrls.uv_search && mbmi->bawp_flag[0] &&
+        xd->is_chroma_ref && !pcs->ppcs->av2_cm->seq_params.monochrome;
+    uint64_t pred_sse_y = 0;
+    uint64_t pred_sse_u = 0;
+    uint64_t pred_sse_v = 0;
+    uint64_t pred_sse   = 0;
+    bool     skip_uv_tx = false;
+
+    // For inter blocks without BAWP chroma search, compute pred_sse before av2_encode_sb so
+    // skip_mode, exact-zero residuals, and RD-provable zero blocks (tx_shortcut) bypass transform/quant/itx.
+    if (is_inter && !bawp_uv_mod) {
+        SpatialFullDistType spatial_full_dist_type_fun = ctx->hbd_md ? md_full_dist_16bit : md_full_dist_8bit;
+        PictureBufferDesc*  src = ctx->hbd_md ? pcs->input_frame16bit : pcs->ppcs->enhanced_pic;
+        const uint32_t      y_w = md_dist_extent(pcs, 0, 0, ctx->blk_org_x, ctx->blk_geom->bwidth);
+        const uint32_t      y_h = md_dist_extent(pcs, 0, 1, ctx->blk_org_y, ctx->blk_geom->bheight);
+        pred_sse_y              = spatial_full_dist_type_fun(src->y_buffer,
+                                                input_origin_index,
+                                                src->y_stride,
+                                                cand_bf->pred->y_buffer,
+                                                0,
+                                                cand_bf->pred->y_stride,
+                                                y_w,
+                                                y_h);
+        pred_sse = pred_sse_y;
+        if (has_uv_eval) {
+            const uint32_t uv_w = md_dist_extent(
+                pcs, 1, 0, ctx->round_origin_x >> get_chroma_ssx(ctx->color_format), (uint32_t)blk_width_uv);
+            const uint32_t uv_h = md_dist_extent(
+                pcs, 1, 1, ctx->round_origin_y >> get_chroma_ssy(ctx->color_format), (uint32_t)blk_height_uv);
+            pred_sse_u = spatial_full_dist_type_fun(src->u_buffer,
+                                                    input_cb_origin_in_index,
+                                                    src->u_stride,
+                                                    cand_bf->pred->u_buffer,
+                                                    0,
+                                                    cand_bf->pred->u_stride,
+                                                    uv_w,
+                                                    uv_h);
+            pred_sse_v = spatial_full_dist_type_fun(src->v_buffer,
+                                                    input_cb_origin_in_index,
+                                                    src->v_stride,
+                                                    cand_bf->pred->v_buffer,
+                                                    0,
+                                                    cand_bf->pred->v_stride,
+                                                    uv_w,
+                                                    uv_h);
+            pred_sse += pred_sse_u + pred_sse_v;
+        }
+
+        const bool is_lossless = xd->lossless[mbmi->segment_id] != 0;
+        const bool is_ibc      = is_intrabc_block(&cand->mbmi, xd->tree_type);
+        uint64_t   y_rd_th     = 0;
+        uint64_t   uv_rd_th    = 0;
+        if (!is_lossless && !is_ibc) {
+            const uint8_t sc_lvl = pcs->tx_shortcut_level;
+            // In RDCOST units, 1 bit of rate costs `rdmult`, while distortion is `(sse_8bit << 4) << RDDIV_BITS`.
+            // Coding any non-zero TU costs >= 4.5-6 bits, so pred_sse below 2-4 bits rarely beats skip_txfm.
+            const uint64_t y_bits = (ctx->pd_pass == PD_PASS_0) ? 3
+                : (pcs->enc_mode >= ENC_M12)                    ? 8
+                : (pcs->enc_mode >= ENC_M11)                    ? 6
+                : (sc_lvl >= 3)                                 ? 4
+                : (sc_lvl == 2)                                 ? 3
+                : (sc_lvl == 1)                                 ? 2
+                                                                : 0;
+            const uint64_t uv_bits = (pcs->enc_mode >= ENC_M12) ? 10
+                : (pcs->enc_mode >= ENC_M11)                    ? 8
+                : (sc_lvl >= 3)                                 ? 5
+                : (sc_lvl == 2)                                 ? 4
+                : (sc_lvl == 1)                                 ? 3
+                                                                : 0;
+            y_rd_th  = (uint64_t)rdmult * y_bits;
+            uv_rd_th = (uint64_t)rdmult * uv_bits;
+        }
+        const uint64_t pred_y_rd = svt_aom_sse_to_8bit(pred_sse_y << 4, ctx->hbd_md) << RDDIV_BITS;
+        const bool     skip_y    = (pred_sse_y == 0) || (y_rd_th && pred_y_rd <= y_rd_th);
+        if (has_uv_eval) {
+            const uint64_t pred_u_rd = svt_aom_sse_to_8bit(pred_sse_u << 4, ctx->hbd_md) << RDDIV_BITS;
+            const uint64_t pred_v_rd = svt_aom_sse_to_8bit(pred_sse_v << 4, ctx->hbd_md) << RDDIV_BITS;
+            const bool     skip_u    = (pred_sse_u == 0) || (uv_rd_th && pred_u_rd <= uv_rd_th);
+            const bool     skip_v    = (pred_sse_v == 0) || (uv_rd_th && pred_v_rd <= uv_rd_th);
+            skip_uv_tx               = skip_u && skip_v;
+        }
+
+        if (skip_y && (!has_uv_eval || skip_uv_tx)) {
+            cand_bf->block_has_coeff    = false;
+            cand_bf->valid_tx_part      = false;
+            cand_bf->prev_luma_no_coeff = ctx->md_stage < MD_STAGE_3;
+            memset(cand_bf->cand->mbmi.tx_partition_type, TX_PARTITION_NONE, sizeof(cand_bf->cand->mbmi.tx_partition_type));
+            memset(cand_bf->eob_per_tx, 0, sizeof(cand_bf->eob_per_tx));
+            memset(cand_bf->cand->cctx_type, CCTX_NONE, sizeof(cand_bf->cand->cctx_type));
+            memset(&cand_bf->ent_ctx, 0, sizeof(EntropyCtxData));
+            memset(x->svt_rdoq_rate, 0, sizeof(x->svt_rdoq_rate));
+            // Force skip_txfm = 1 in svt_aom_full_cost (since all planes were skipped and cand_bf->recon is untouched).
+            x->svt_rdoq_rate[0] = (1 << 24);
+            const BLOCK_SIZE bsize = mbmi->sb_type[xd->tree_type == CHROMA_PART];
+            memset(cand_bf->tx_type_map,
+                   0,
+                   (size_t)(block_size_wide[bsize] / TX_SIZE_W_MIN) * (block_size_high[bsize] / TX_SIZE_H_MIN) *
+                       sizeof(cand_bf->tx_type_map[0]));
+            cand_bf->full_dist = pred_sse;
+            svt_aom_full_cost(ctx, cand_bf, rdmult, pred_sse);
+            return;
+        }
+    }
 
 #if USE_AV2_RDOQ
     // Point pd->above/left_entropy_context at SVT's MD neighbor arrays
@@ -1814,9 +1935,19 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
             ctx->txs_ref_best_rd  = best_rd - mode_rd;
         }
 
+        const bool pd0_no_recon = is_inter && ctx->pd_pass == PD_PASS_0 && !ctx->hbd_md && !ctx->mds_do_chroma &&
+            !ctx->intra_ctrls.enable_intra && !ctx->md_allow_intrabc && !ctx->bawp_ctrls.enabled &&
+            !ctx->inter_intra_comp_ctrls.enabled && !xd->lossless[mbmi->segment_id] &&
+            (ctx->blk_org_x + ctx->blk_geom->bwidth <= (uint32_t)pcs->ppcs->av2_cm->width) &&
+            (ctx->blk_org_y + ctx->blk_geom->bheight <= (uint32_t)pcs->ppcs->av2_cm->height);
+
         if (is_inter) {
-            copy_cand_pred_to_cand_recon(ctx, xd, cand_bf, AVM_PLANE_Y, AVM_PLANE_Y);
-            aim_xd_dst_to(ctx, xd, cand_bf->recon, AVM_PLANE_Y, AVM_PLANE_Y);
+            if (!pd0_no_recon) {
+                copy_cand_pred_to_cand_recon(ctx, xd, cand_bf, AVM_PLANE_Y, AVM_PLANE_Y);
+                aim_xd_dst_to(ctx, xd, cand_bf->recon, AVM_PLANE_Y, AVM_PLANE_Y);
+            } else {
+                x->svt_tx_dist_delta_q4 = 0;
+            }
             // Skip the TXS search if the partition is inherited, or if the modeled cost is well above the budget
             const bool skip_txs_search = ctx->mds_txs_ctrls.inter_enabled &&
                 (reuse_tx_part ||
@@ -1829,12 +1960,18 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
             if (skip_txs_search) {
                 ctx->mds_txs_ctrls.inter_enabled = 0;
             }
-            av2_encode_sb(ctx, pcs->ppcs->av2_cm, x, mbmi->sb_type[xd->tree_type == CHROMA_PART], OUTPUT_ENABLED, 0, 1);
+            av2_encode_sb(ctx,
+                          pcs->ppcs->av2_cm,
+                          x,
+                          mbmi->sb_type[xd->tree_type == CHROMA_PART],
+                          pd0_no_recon ? DRY_RUN_NORMAL : OUTPUT_ENABLED,
+                          0,
+                          1);
             ctx->cand_tx_part_reuse = 0;
             if (skip_txs_search) {
                 ctx->mds_txs_ctrls.inter_enabled = 1;
             }
-            if (ctx->mds_do_chroma) {
+            if (ctx->mds_do_chroma && !skip_uv_tx) {
                 bool bawp_uv_rd_done = false;
                 if (ctx->bawp_ctrls.uv_search && mbmi->bawp_flag[0] && xd->is_chroma_ref &&
                     !pcs->ppcs->av2_cm->seq_params.monochrome) {
@@ -1869,6 +2006,16 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
         }
 
         copy_xd_tx_to_cand_buffer(pcs, ctx, cand_bf, x);
+        // When chroma TX was shortcut-skipped, if luma also produced no coeffs then force skip_txfm = 1
+        // (matching the All-Skip path); if luma has coeffs, mode_decision.c reads pred->u/v directly
+        // whenever !u_has_coeff / !v_has_coeff, and we also keep cand_bf->recon->u/v valid.
+        if (skip_uv_tx && xd->is_chroma_ref) {
+            if (!cand_bf->y_has_coeff) {
+                x->svt_rdoq_rate[0] = (1 << 24);
+            } else {
+                copy_cand_pred_to_cand_recon(ctx, xd, cand_bf, AVM_PLANE_U, AVM_PLANE_V);
+            }
+        }
         // The TX partition just saved to cand->mbmi is the one this candidate was encoded with, so a
         // later MD stage can reuse it. Only a stage that searched it has one to hand over
         cand_bf->valid_tx_part      = is_inter && ctx->mds_txs_ctrls.inter_enabled;
@@ -1878,90 +2025,101 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
             svt_aom_get_blk_cctx_types(xd, cand_bf->cand->cctx_type);
         }
 
-        // pred_sse is computed here, AFTER av2_encode_intra_planes: the CfL search may replace the chroma
-        // prediction, and the !block_has_coeff invariant needs the SSE of what was actually coded.
-        const BLOCK_SIZE plane_bsize_uv = get_mb_plane_block_size(
-            xd, xd->mi[0], 1, xd->plane[1].subsampling_x, xd->plane[1].subsampling_y);
-        // A block without chroma can have no chroma block size (e.g. the first 4xN block of a pair in 4:2:2)
-        const int blk_width_uv  = plane_bsize_uv == BLOCK_INVALID ? 0 : block_size_wide[plane_bsize_uv];
-        const int blk_height_uv = plane_bsize_uv == BLOCK_INVALID ? 0 : block_size_high[plane_bsize_uv];
-        uint64_t  pred_sse      = 0;
-        {
+        // For intra (or BAWP chroma), pred_sse must be computed AFTER av2_encode_intra_planes / BAWP search
+        // since CfL/BAWP may replace the chroma prediction.
+        if (!is_inter || bawp_uv_mod) {
             SpatialFullDistType spatial_full_dist_type_fun = ctx->hbd_md ? md_full_dist_16bit : md_full_dist_8bit;
             PictureBufferDesc*  src = ctx->hbd_md ? pcs->input_frame16bit : pcs->ppcs->enhanced_pic;
             const uint32_t      y_w = md_dist_extent(pcs, 0, 0, ctx->blk_org_x, ctx->blk_geom->bwidth);
             const uint32_t      y_h = md_dist_extent(pcs, 0, 1, ctx->blk_org_y, ctx->blk_geom->bheight);
-            pred_sse += spatial_full_dist_type_fun(src->y_buffer,
-                                                   input_origin_index,
-                                                   src->y_stride,
-                                                   cand_bf->pred->y_buffer,
-                                                   0,
-                                                   cand_bf->pred->y_stride,
-                                                   y_w,
-                                                   y_h);
-            if (ctx->mds_do_chroma && ctx->has_uv && blk_width_uv) {
+            pred_sse_y              = spatial_full_dist_type_fun(src->y_buffer,
+                                                    input_origin_index,
+                                                    src->y_stride,
+                                                    cand_bf->pred->y_buffer,
+                                                    0,
+                                                    cand_bf->pred->y_stride,
+                                                    y_w,
+                                                    y_h);
+            pred_sse = pred_sse_y;
+            if (has_uv_eval) {
                 const uint32_t uv_w = md_dist_extent(
                     pcs, 1, 0, ctx->round_origin_x >> get_chroma_ssx(ctx->color_format), (uint32_t)blk_width_uv);
                 const uint32_t uv_h = md_dist_extent(
                     pcs, 1, 1, ctx->round_origin_y >> get_chroma_ssy(ctx->color_format), (uint32_t)blk_height_uv);
-                pred_sse += spatial_full_dist_type_fun(src->u_buffer,
-                                                       input_cb_origin_in_index,
-                                                       src->u_stride,
-                                                       cand_bf->pred->u_buffer,
-                                                       0,
-                                                       cand_bf->pred->u_stride,
-                                                       uv_w,
-                                                       uv_h);
-                pred_sse += spatial_full_dist_type_fun(src->v_buffer,
-                                                       input_cb_origin_in_index,
-                                                       src->v_stride,
-                                                       cand_bf->pred->v_buffer,
-                                                       0,
-                                                       cand_bf->pred->v_stride,
-                                                       uv_w,
-                                                       uv_h);
+                pred_sse_u = spatial_full_dist_type_fun(src->u_buffer,
+                                                        input_cb_origin_in_index,
+                                                        src->u_stride,
+                                                        cand_bf->pred->u_buffer,
+                                                        0,
+                                                        cand_bf->pred->u_stride,
+                                                        uv_w,
+                                                        uv_h);
+                pred_sse_v = spatial_full_dist_type_fun(src->v_buffer,
+                                                        input_cb_origin_in_index,
+                                                        src->v_stride,
+                                                        cand_bf->pred->v_buffer,
+                                                        0,
+                                                        cand_bf->pred->v_stride,
+                                                        uv_w,
+                                                        uv_h);
+                pred_sse += pred_sse_u + pred_sse_v;
             }
         }
 
         //include txs as part of the coeff rate
         x->svt_rdoq_rate[0] += av2_tx_partition_rate(pcs->ppcs->av2_cm, x);
 
-        // Pixel-domain distortion: the TX path reconstructs in cand_bf->recon at the MD
-        // buffer depth (16-bit when hbd_md, 8-bit otherwise), so source and kernel follow hbd_md.
+        // Pixel-domain distortion: reuse pred_sse per plane whenever no coeff modified recon (100% bit-exact).
         {
             SpatialFullDistType spatial_full_dist_type_fun = ctx->hbd_md ? md_full_dist_16bit : md_full_dist_8bit;
-            PictureBufferDesc*  src = ctx->hbd_md ? pcs->input_frame16bit : pcs->ppcs->enhanced_pic;
-            const uint32_t      y_w = md_dist_extent(pcs, 0, 0, ctx->blk_org_x, ctx->blk_geom->bwidth);
-            const uint32_t      y_h = md_dist_extent(pcs, 0, 1, ctx->blk_org_y, ctx->blk_geom->bheight);
-            cand_bf->full_dist      = spatial_full_dist_type_fun(src->y_buffer,
-                                                                 input_origin_index,
-                                                                 src->y_stride,
-                                                                 cand_bf->recon->y_buffer,
-                                                                 0,
-                                                                 cand_bf->recon->y_stride,
-                                                                 y_w,
-                                                                 y_h);
+            PictureBufferDesc*  src         = ctx->hbd_md ? pcs->input_frame16bit : pcs->ppcs->enhanced_pic;
+            const bool          no_tx_split = is_inter || !has_tx_part(xd);
+            if (no_tx_split && !cand_bf->y_has_coeff) {
+                cand_bf->full_dist = pred_sse_y;
+            } else if (pd0_no_recon) {
+                const int64_t recon_sse_q4 = ((int64_t)pred_sse_y << 4) - x->svt_tx_dist_delta_q4;
+                cand_bf->full_dist         = recon_sse_q4 > 0 ? (uint64_t)((recon_sse_q4 + 8) >> 4) : 0;
+            } else {
+                const uint32_t y_w = md_dist_extent(pcs, 0, 0, ctx->blk_org_x, ctx->blk_geom->bwidth);
+                const uint32_t y_h = md_dist_extent(pcs, 0, 1, ctx->blk_org_y, ctx->blk_geom->bheight);
+                cand_bf->full_dist = spatial_full_dist_type_fun(src->y_buffer,
+                                                                input_origin_index,
+                                                                src->y_stride,
+                                                                cand_bf->recon->y_buffer,
+                                                                0,
+                                                                cand_bf->recon->y_stride,
+                                                                y_w,
+                                                                y_h);
+            }
             if (ctx->mds_do_chroma && ctx->has_uv && blk_width_uv) {
                 const uint32_t uv_w = md_dist_extent(
                     pcs, 1, 0, ctx->round_origin_x >> get_chroma_ssx(ctx->color_format), (uint32_t)blk_width_uv);
                 const uint32_t uv_h = md_dist_extent(
                     pcs, 1, 1, ctx->round_origin_y >> get_chroma_ssy(ctx->color_format), (uint32_t)blk_height_uv);
-                cand_bf->full_dist += spatial_full_dist_type_fun(src->u_buffer,
-                                                                 input_cb_origin_in_index,
-                                                                 src->u_stride,
-                                                                 cand_bf->recon->u_buffer,
-                                                                 0,
-                                                                 cand_bf->recon->u_stride,
-                                                                 uv_w,
-                                                                 uv_h);
-                cand_bf->full_dist += spatial_full_dist_type_fun(src->v_buffer,
-                                                                 input_cb_origin_in_index,
-                                                                 src->v_stride,
-                                                                 cand_bf->recon->v_buffer,
-                                                                 0,
-                                                                 cand_bf->recon->v_stride,
-                                                                 uv_w,
-                                                                 uv_h);
+                const bool skip_u_sse = no_tx_split && !cand_bf->u_has_coeff &&
+                    (!cand_bf->v_has_coeff || !ctx->cctx_ctrls.enabled);
+                const bool skip_v_sse = no_tx_split && !cand_bf->v_has_coeff &&
+                    (!cand_bf->u_has_coeff || !ctx->cctx_ctrls.enabled);
+                cand_bf->full_dist += skip_u_sse
+                    ? pred_sse_u
+                    : spatial_full_dist_type_fun(src->u_buffer,
+                                                 input_cb_origin_in_index,
+                                                 src->u_stride,
+                                                 cand_bf->recon->u_buffer,
+                                                 0,
+                                                 cand_bf->recon->u_stride,
+                                                 uv_w,
+                                                 uv_h);
+                cand_bf->full_dist += skip_v_sse
+                    ? pred_sse_v
+                    : spatial_full_dist_type_fun(src->v_buffer,
+                                                 input_cb_origin_in_index,
+                                                 src->v_stride,
+                                                 cand_bf->recon->v_buffer,
+                                                 0,
+                                                 cand_bf->recon->v_stride,
+                                                 uv_w,
+                                                 uv_h);
 
                 *cand_bf->full_cost = cand_bf->full_dist;
             }

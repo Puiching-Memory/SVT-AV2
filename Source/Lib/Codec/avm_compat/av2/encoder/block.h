@@ -1099,6 +1099,7 @@ typedef struct macroblock {
     // SVT integration hook: per-plane coefficient rate accumulated by RDOQ
     // (av2_encode_block_intra), read by av2_full_loop_core (tx_loop.c).
     int svt_rdoq_rate[MAX_MB_PLANE];
+    int64_t svt_tx_dist_delta_q4;
 
     // SVT: the TXT and TCQ controls of the current MD stage
     TxtControls txt_ctrls;

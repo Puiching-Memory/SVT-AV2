@@ -6735,14 +6735,16 @@ uint32_t svt_aom_product_full_mode_decision(PictureControlSet* pcs, ModeDecision
             }
 
             // The warp reference lists exist for the single inter references only (not for compound, intra or TIP)
-            if (ref_frame_type >= 0 && ref_frame_type < INTER_REFS_PER_FRAME) {
-                memcpy(mbmi_ext_frame->warp_param_stack,
-                       xd->warp_param_stack[ref_frame_type],
-                       sizeof(mbmi_ext_frame->warp_param_stack));
-            } else {
-                for (int warp_idx = 0; warp_idx < MAX_WARP_REF_CANDIDATES; ++warp_idx) {
-                    mbmi_ext_frame->warp_param_stack[warp_idx].wm_params = default_warp_params;
-                    mbmi_ext_frame->warp_param_stack[warp_idx].proj_type = PROJ_DEFAULT;
+            if (ctx->wm_ctrls.enabled) {
+                if (ref_frame_type >= 0 && ref_frame_type < INTER_REFS_PER_FRAME) {
+                    memcpy(mbmi_ext_frame->warp_param_stack,
+                           xd->warp_param_stack[ref_frame_type],
+                           sizeof(mbmi_ext_frame->warp_param_stack));
+                } else {
+                    for (int warp_idx = 0; warp_idx < MAX_WARP_REF_CANDIDATES; ++warp_idx) {
+                        mbmi_ext_frame->warp_param_stack[warp_idx].wm_params = default_warp_params;
+                        mbmi_ext_frame->warp_param_stack[warp_idx].proj_type = PROJ_DEFAULT;
+                    }
                 }
             }
         }
@@ -6794,8 +6796,8 @@ uint32_t svt_aom_product_full_mode_decision(PictureControlSet* pcs, ModeDecision
     // block.
     svt_memcpy(&blk_ptr->ent_ctx, &cand_bf->ent_ctx, sizeof(EntropyCtxData));
 
-    // If bypassing EncDec, save recon/coeff
-    if (ctx->bypass_encdec) {
+    // If bypassing EncDec, save recon/coeff (not needed in PD_PASS_0 whose pc_tree is discarded right after PD0)
+    if (ctx->bypass_encdec && ctx->pd_pass != PD_PASS_0) {
         const uint32_t         y_area         = ctx->blk_geom->bwidth * ctx->blk_geom->bheight;
         const CHROMA_REF_INFO* cri_coeff      = &blk_ptr->mbmi.chroma_ref_info;
         const BLOCK_SIZE       bsize_uv_coeff = get_plane_block_size(
@@ -6859,12 +6861,13 @@ uint32_t svt_aom_product_full_mode_decision(PictureControlSet* pcs, ModeDecision
                 }
             }
 
-            // Copy Y plane recon
+            // Copy Y plane recon (inter planes with no coeffs match cand_bf->pred directly)
             MACROBLOCK* const  x  = ctx->av2x;
             MACROBLOCKD* const xd = &x->e_mbd;
-            assert(IMPLIES(!is_inter_block(&cand_bf->cand->mbmi, xd->tree_type),
-                           !cand_bf->cand->mbmi.skip_txfm[xd->tree_type == CHROMA_PART]));
-            PictureBufferDesc* cand_recon = cand_bf->cand->mbmi.skip_txfm[xd->tree_type == CHROMA_PART]
+            const bool         is_inter_blk = is_inter_block(&cand_bf->cand->mbmi, xd->tree_type);
+            const bool         is_skip_txfm = cand_bf->cand->mbmi.skip_txfm[xd->tree_type == CHROMA_PART] != 0;
+            assert(IMPLIES(!is_inter_blk, !is_skip_txfm));
+            PictureBufferDesc* cand_recon_y = (is_skip_txfm || (is_inter_blk && !cand_bf->y_has_coeff))
                 ? cand_bf->pred
                 : cand_bf->recon;
             // cand_bf->pred/recon, recon_tmp and the recon pic are all allocated at the enc bit depth
@@ -6872,7 +6875,7 @@ uint32_t svt_aom_product_full_mode_decision(PictureControlSet* pcs, ModeDecision
             for (int row = 0; row < y_h; ++row) {
                 svt_memcpy(dst_recon_buffer->y_buffer +
                                ((size_t)rec_luma_offset + (size_t)row * dst_recon_buffer->y_stride) * bps,
-                           cand_recon->y_buffer + (size_t)row * cand_recon->y_stride * bps,
+                           cand_recon_y->y_buffer + (size_t)row * cand_recon_y->y_stride * bps,
                            (size_t)y_w * bps);
             }
 
@@ -6880,20 +6883,29 @@ uint32_t svt_aom_product_full_mode_decision(PictureControlSet* pcs, ModeDecision
                 const CHROMA_REF_INFO* cri            = &blk_ptr->mbmi.chroma_ref_info;
                 const BLOCK_SIZE       plane_bsize_uv = get_plane_block_size(
                     cri->bsize_base, get_chroma_ssx(ctx->color_format), get_chroma_ssy(ctx->color_format));
-                const int uv_w = block_size_wide[plane_bsize_uv];
-                const int uv_h = block_size_high[plane_bsize_uv];
+                const int          uv_w         = block_size_wide[plane_bsize_uv];
+                const int          uv_h         = block_size_high[plane_bsize_uv];
+                const bool         no_cctx_mod  = !ctx->cctx_ctrls.enabled;
+                PictureBufferDesc* cand_recon_u = (is_skip_txfm || (is_inter_blk && !cand_bf->u_has_coeff &&
+                                                                    (no_cctx_mod || !cand_bf->v_has_coeff)))
+                    ? cand_bf->pred
+                    : cand_bf->recon;
+                PictureBufferDesc* cand_recon_v = (is_skip_txfm || (is_inter_blk && !cand_bf->v_has_coeff &&
+                                                                    (no_cctx_mod || !cand_bf->u_has_coeff)))
+                    ? cand_bf->pred
+                    : cand_bf->recon;
                 // Copy U plane recon
                 for (int row = 0; row < uv_h; ++row) {
                     svt_memcpy(dst_recon_buffer->u_buffer +
                                    ((size_t)rec_cb_offset + (size_t)row * dst_recon_buffer->u_stride) * bps,
-                               cand_recon->u_buffer + (size_t)row * cand_recon->u_stride * bps,
+                               cand_recon_u->u_buffer + (size_t)row * cand_recon_u->u_stride * bps,
                                (size_t)uv_w * bps);
                 }
                 // Copy V plane recon
                 for (int row = 0; row < uv_h; ++row) {
                     svt_memcpy(dst_recon_buffer->v_buffer +
                                    ((size_t)rec_cr_offset + (size_t)row * dst_recon_buffer->v_stride) * bps,
-                               cand_recon->v_buffer + (size_t)row * cand_recon->v_stride * bps,
+                               cand_recon_v->v_buffer + (size_t)row * cand_recon_v->v_stride * bps,
                                (size_t)uv_w * bps);
                 }
             }

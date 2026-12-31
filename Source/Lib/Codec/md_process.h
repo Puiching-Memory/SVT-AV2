@@ -1175,6 +1175,7 @@ typedef struct ModeDecisionContext {
     // Max DRL candidates for NEARMV, and per list for NEAR_NEARMV before reduce_max_drl_refmvs (0: no cap)
     uint8_t      near_drl_cap;
     uint8_t      near_near_drl_cap;
+    bool         disable_compound_refs;
     bool         ref_costs_initialized;
     unsigned int ref_costs_single[SINGLE_REF_FRAMES];
     unsigned int ref_costs_comp[MAX_COMPOUND_REF_INDEX][MAX_COMPOUND_REF_INDEX];
@@ -1268,6 +1269,7 @@ static inline void svt_aom_invalidate_recon_map(ModeDecisionContext* ctx) {
 
 // True when the deblock-aware partition search needs MD's per-block recon (recon_tmp + recon picture).
 bool svt_av2_md_dlk_rd_recon(const PictureControlSet* pcs, const ModeDecisionContext* ctx);
+bool svt_av2_need_md_recon_pic(const PictureControlSet* pcs, const ModeDecisionContext* ctx);
 
 /**************************************
  * Extern Function Declarations

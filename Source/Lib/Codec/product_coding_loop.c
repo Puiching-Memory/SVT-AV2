@@ -132,14 +132,25 @@ static void copy_recon_rows(uint8_t* dst, int dst_stride, const uint8_t* src, in
     }
 }
 
+bool svt_av2_need_md_recon_pic(const PictureControlSet* pcs, const ModeDecisionContext* ctx) {
+    if (ctx->pd_pass == PD_PASS_0) {
+        return false;
+    }
+    if (!ctx->skip_intra &&
+        (pcs->ppcs->av2_cm->seq_params.enable_cfl_intra || pcs->ppcs->av2_cm->seq_params.enable_mhccp ||
+         pcs->ppcs->av2_cm->seq_params.enable_mrls)) {
+        return true;
+    }
+    return svt_av2_md_dlk_rd_recon(pcs, ctx) || ctx->ibc_cur_sb;
+}
+
 static void copy_blk_recon_to_recon_pic(PictureControlSet* pcs, ModeDecisionContext* ctx, int org_x, int org_y,
                                         int bwidth, int bheight, int org_x_uv, int org_y_uv, int bwidth_uv,
                                         int bheight_uv, bool has_luma, bool has_chroma) {
     if (ctx->fixed_partition || !ctx->blk_ptr->recon_tmp) {
         return;
     }
-    if (!(pcs->ppcs->av2_cm->seq_params.enable_cfl_intra || pcs->ppcs->av2_cm->seq_params.enable_mhccp ||
-          pcs->ppcs->av2_cm->seq_params.enable_mrls || svt_av2_md_dlk_rd_recon(pcs, ctx) || ctx->ibc_cur_sb)) {
+    if (!svt_av2_need_md_recon_pic(pcs, ctx)) {
         return;
     }
     PictureBufferDesc* recon_pic = NULL;
@@ -994,6 +1005,13 @@ static void md_stage_0(PictureControlSet* pcs, ModeDecisionContext* ctx,
                             highest_cost       = fast_cost_array[buff];
                         }
                     }
+                }
+            }
+            if (pcs->slice_type != I_SLICE && pcs->enc_mode >= ENC_M6 && cand->cand_class != CAND_CLASS_0) {
+                const uint32_t early_bits = (pcs->enc_mode >= ENC_M11) ? 3 : 2;
+                const uint32_t fl         = ctx->hbd_md ? ctx->rdmult[SVT_10_BIT_MD] : ctx->rdmult[SVT_8_BIT_MD];
+                if ((cand_bf->luma_fast_dist << (4 + RDDIV_BITS)) <= (uint64_t)fl * early_bits) {
+                    break;
                 }
             }
         }
@@ -2833,13 +2851,18 @@ static void save_recon_to_blk_na(PictureControlSet* pcs, ModeDecisionContext* ct
     const int uv_w = plane_bsize_uv == BLOCK_INVALID ? 0 : block_size_wide[plane_bsize_uv];
     const int uv_h = plane_bsize_uv == BLOCK_INVALID ? 0 : block_size_high[plane_bsize_uv];
     //copy neigh recon data in blk_ptr
-    PictureBufferDesc* recon_ptr       = cand_bf->recon;
+    const bool use_cand_directly = !ctx->bypass_encdec || ctx->pd_pass == PD_PASS_0;
+    PictureBufferDesc* recon_ptr = (use_cand_directly &&
+                                    cand_bf->cand->mbmi.skip_txfm[ctx->av2x->e_mbd.tree_type == CHROMA_PART])
+        ? cand_bf->pred
+        : cand_bf->recon;
     uint32_t           rec_luma_offset = 0;
     uint32_t           rec_cb_offset   = 0;
     uint32_t           rec_cr_offset   = 0;
 
-    // If bypassing encdec, recon is stored in different buffer; need to update the buffer to copy from
-    if (ctx->bypass_encdec) {
+    // If bypassing encdec (PD_PASS_1), recon is stored in recon_tmp / recon_pic; in PD_PASS_0 we skip
+    // populating recon_tmp (discarded after PD0) and read the winning candidate buffer directly.
+    if (!use_cand_directly) {
         // If using a fixed partition structure (only pred depth and no NSQ, can copy directly to final buffer
         // b/c no d1 or d2 decision
         if (ctx->fixed_partition) {
@@ -2983,7 +3006,8 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
     ctx->mrl_nbr_staged_lbd = false;
     // Blocks larger than 64 always predict luma per 64x64 TX unit in the window. 8-bit encodes (intra_win_luma8)
     // code the luma of every intra block at 8 bits (av2_full_loop_core()): they only read the 8-bit window.
-    if (ctx->txs_ctrls.intra_enabled || coding_block_disallows_tx_partitioning(blk_geom->bsize)) {
+    if ((ctx->intra_ctrls.enable_intra || ctx->inter_intra_comp_ctrls.enabled) &&
+        (ctx->txs_ctrls.intra_enabled || coding_block_disallows_tx_partitioning(blk_geom->bsize))) {
         if (ctx->intra_win_luma8) {
             assert(!ctx->hbd_md);
             svt_aom_intra_win_stage_luma_lbd(ctx);
@@ -3283,7 +3307,11 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
     //}
 #endif
     // The recon neighbor arrays are also read by inter tools: saved even when intra is skipped
-    save_recon_to_blk_na(pcs, ctx, cand_bf);
+    // except in PD_PASS_0 when no recon-reading tool (intra/IBC/BAWP/interintra) is active.
+    if (!(ctx->pd_pass == PD_PASS_0 && !ctx->intra_ctrls.enable_intra && !ctx->md_allow_intrabc &&
+          !ctx->bawp_ctrls.enabled && !ctx->inter_intra_comp_ctrls.enabled)) {
+        save_recon_to_blk_na(pcs, ctx, cand_bf);
+    }
     blk_ptr->recon_id = ++ctx->recon_id_last;
 }
 
@@ -3571,6 +3599,9 @@ void svt_aom_init_sb_data(SequenceControlSet* scs, PictureControlSet* pcs, ModeD
         MV_REFERENCE_FRAME       rf[2];
         av2_set_ref_frame(rf, ref_frame_type);
         if (rf[0] >= ctx->num_total_refs_md || (is_inter_ref_frame(rf[1]) && rf[1] >= ctx->num_total_refs_md)) {
+            continue;
+        }
+        if (ctx->disable_compound_refs && is_inter_ref_frame(rf[1])) {
             continue;
         }
         ctx->av2_ref_frame_type_arr[ctx->av2_tot_ref_frame_types++] = ref_frame_type;
@@ -4679,7 +4710,7 @@ node as an intra region and keep it if cheaper. The region is coded as: the node
 region_type = INTRA_REGION, then a luma-only intra partition tree under the node, then one chroma block for the whole
 node. Only partitions that code region_type at the node can be used (thus PARTITION_NONE is not allowed).
 */
-static void sdp_search_intra_region(PictureControlSet* pcs, ModeDecisionContext* ctx, PC_TREE* pc_tree,
+static bool sdp_search_intra_region(PictureControlSet* pcs, ModeDecisionContext* ctx, PC_TREE* pc_tree,
                                     const bool partition_allowed[ALL_PARTITION_TYPES],
                                     const int partition_rates[ALL_PARTITION_TYPES], uint32_t scratch_na_idx,
                                     BankSave* bank, uint64_t bank_id, int parent_partition_rate,
@@ -4698,7 +4729,7 @@ static void sdp_search_intra_region(PictureControlSet* pcs, ModeDecisionContext*
         !is_bsize_allowed_for_extended_sdp(bsize, PARTITION_HORZ) || max_recursion_depth == 0 ||
         AVMMAX(block_size_wide[bsize], block_size_high[bsize]) > pcs->scs->sdp_ctrls.max_region_size ||
         pc_tree->partition == PARTITION_NONE) {
-        return;
+        return false;
     }
     // Partitions that code region_type at the node, with the INTRA_REGION rate added
     const int region_ctx                     = get_intra_region_context(bsize);
@@ -4716,20 +4747,20 @@ static void sdp_search_intra_region(PictureControlSet* pcs, ModeDecisionContext*
         region_cnt += ctx->region_root_allowed[p];
     }
     if (!region_cnt) {
-        return;
+        return false;
     }
     // Early termination for Extended SDP:
     uint32_t total = 0, inter = 0;
     sdp_count_inter_blocks(pc_tree, &total, &inter);
     if (!total || inter * 2 > total) {
-        return;
+        return false;
     }
     // and when intra does not beat inter by far in the intra blocks (ratio of their luma prediction distortions)
     if (pcs->scs->sdp_ctrls.region_intra_margin) {
         uint64_t intra_dist = 0, inter_dist = 0;
         sdp_intra_inter_dist(pc_tree, &intra_dist, &inter_dist);
         if (intra_dist && inter_dist * 100 <= intra_dist * pcs->scs->sdp_ctrls.region_intra_margin) {
-            return;
+            return false;
         }
     }
 
@@ -4791,6 +4822,7 @@ static void sdp_search_intra_region(PictureControlSet* pcs, ModeDecisionContext*
     if (!pc_tree->intra_region) {
         svt_aom_free_pc_tree_regions(pc_tree);
     }
+    return true;
 }
 
 bool svt_av2_pick_partition(PictureControlSet* pcs, ModeDecisionContext* ctx, PC_TREE* pc_tree,
@@ -4902,33 +4934,36 @@ bool svt_av2_pick_partition(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
             allowed_part_count = 1;
         }
     }
-    const uint32_t full_lambda        = ctx->hbd_md ? ctx->rdmult_sb[SVT_10_BIT_MD] : ctx->rdmult_sb[SVT_8_BIT_MD];
-    PARTITION_TYPE best_partition     = PARTITION_INVALID;
-    bool           first_shape_tested = false;
-    // snapshot of the banks of the node entry (no copy until they change), released after its last use below
-    BankSave*      bank_before_shapes    = svt_aom_bank_snapshot(ctx);
+    const uint32_t full_lambda          = ctx->hbd_md ? ctx->rdmult_sb[SVT_10_BIT_MD] : ctx->rdmult_sb[SVT_8_BIT_MD];
+    PARTITION_TYPE best_partition       = PARTITION_INVALID;
+    PARTITION_TYPE last_dirty_partition = PARTITION_INVALID;
+    bool           first_shape_tested   = false;
+    // NONE moves after HORZ/VERT for a block whose partition is not forced
+    const bool forced_partition = allowed_part_count == 1 || (use_pd0_info && pd0_allowed_part_count == 1) ||
+        prev_partition != PARTITION_INVALID;
+    const bool may_run_ext_sdp = !frame_is_intra_only(cm) && cm->seq_params.enable_extended_sdp &&
+        !cm->seq_params.monochrome && pcs->scs->sdp_ctrls.ext_sdp &&
+        !(pcs->scs->sdp_ctrls.base_layer_only && pcs->temporal_layer_index > 0) && ctx->pd_pass == PD_PASS_1 &&
+        pc_tree->tree_type == SHARED_PART && pc_tree->region_type == MIXED_INTER_INTRA_REGION &&
+        pc_tree->parent != NULL && pc_tree->extended_sdp_allowed_flag && ctx->intra_ctrls.enable_intra &&
+        !ctx->skip_intra && is_bsize_allowed_for_extended_sdp(pc_tree->bsize, PARTITION_HORZ) &&
+        max_recursion_depth > 0 &&
+        AVMMAX(block_size_wide[pc_tree->bsize], block_size_high[pc_tree->bsize]) <=
+            pcs->scs->sdp_ctrls.max_region_size;
+    const bool need_entry_snapshot = !forced_partition || may_run_ext_sdp;
+    // snapshot of the banks of the node entry (no copy until they change), skipped when at most 1 shape can run
+    BankSave*      bank_before_shapes    = need_entry_snapshot ? svt_aom_bank_snapshot(ctx) : NULL;
     const uint64_t bank_id_before_shapes = ctx->bank_id;
-    // Private neighbour-array scratch slot for THIS recursion frame. Must be depth-indexed (not a
-    // single shared slot) since children recursed into below (svt_aom_pick_partition) may
-    // themselves need to save/restore their own state at a deeper depth - using a shared slot would
-    // let that nested save/restore clobber this frame's still-pending saved snapshot.
-    const uint32_t scratch_na_idx = MD_NEIGHBOR_ARRAY_SCRATCH_BASE + (uint32_t)pc_tree->depth;
+    const uint32_t scratch_na_idx        = MD_NEIGHBOR_ARRAY_SCRATCH_BASE + (uint32_t)pc_tree->depth;
     assert(scratch_na_idx < NA_TOT_CNT && "MAX_MD_PARTITION_RECURSION_DEPTH exceeded - increase the constant (pcs.h)");
-    // Save this node's entering ("no shape tested yet") neighbour-array state UP FRONT, before any
-    // subblock of the FIRST shape is tested. This CANNOT be deferred until after subblock 0 has been
-    // tested: subblock 0 is tested via a recursive svt_aom_pick_partition call which - if it further
-    // subdivides - commits its own children's data into this same live array before returning, so
-    // saving any later than this would capture an already-dirtied snapshot instead of the true
-    // clean state needed to reset before trying the next shape.
-    svt_aom_copy_neighbour_arrays(pcs, ctx, MD_NEIGHBOR_ARRAY_INDEX, scratch_na_idx, pc_tree);
+    if (need_entry_snapshot) {
+        svt_aom_copy_neighbour_arrays(pcs, ctx, MD_NEIGHBOR_ARRAY_INDEX, scratch_na_idx, pc_tree);
+    }
     bool prune_ext_part[ALL_PARTITION_TYPES] = {false};
     bool part_searched[ALL_PARTITION_TYPES]  = {false};
     // cost of each searched shape, and whether its search ran to the end
     int64_t part_cost[ALL_PARTITION_TYPES]     = {0};
     bool    part_complete[ALL_PARTITION_TYPES] = {false};
-    // NONE moves after HORZ/VERT for a block whose partition is not forced
-    const bool forced_partition = allowed_part_count == 1 || (use_pd0_info && pd0_allowed_part_count == 1) ||
-        prev_partition != PARTITION_INVALID;
     const bool search_none_after_rect = ctx->part_ctrls.adaptive_partition_search_order && !forced_partition &&
         bru_is_sb_active(cm, mi_col, mi_row) && svt_av2_try_none_after_rect(xd, cm, pc_tree->bsize, mi_row, mi_col);
     // PD_PASS_1 PD0 leaf: a square block (8x8 to 64x64) inside the picture, covered by one PD_PASS_0 leaf, NONE
@@ -5045,6 +5080,7 @@ bool svt_av2_pick_partition(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
             }
             // searched only once a sub-block gets past the split cost checks above
             part_searched[partition] = true;
+            last_dirty_partition     = partition;
 
             if (first_shape_tested && i == 0) {
                 //each shape should start with the same ref_mv_bank and warp_param_bank (the same as the square).
@@ -5202,29 +5238,34 @@ bool svt_av2_pick_partition(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
     pc_tree->partition = best_partition;
 
     // Extended SDP: try the node as an intra region
-    if (pc_tree->partition != PARTITION_INVALID) {
-        sdp_search_intra_region(pcs,
-                                ctx,
-                                pc_tree,
-                                partition_allowed,
-                                partition_rates_base,
-                                scratch_na_idx,
-                                bank_before_shapes,
-                                bank_id_before_shapes,
-                                parent_partition_rate,
-                                max_recursion_depth);
+    bool sdp_touched_na = false;
+    if (pc_tree->partition != PARTITION_INVALID && may_run_ext_sdp) {
+        sdp_touched_na = sdp_search_intra_region(pcs,
+                                                 ctx,
+                                                 pc_tree,
+                                                 partition_allowed,
+                                                 partition_rates_base,
+                                                 scratch_na_idx,
+                                                 bank_before_shapes,
+                                                 bank_id_before_shapes,
+                                                 parent_partition_rate,
+                                                 max_recursion_depth);
     }
     // The node entry snapshot is not used anymore (dropped before the commits below change the banks)
-    svt_aom_bank_release(&bank_before_shapes);
+    if (bank_before_shapes) {
+        svt_aom_bank_release(&bank_before_shapes);
+    }
 
-    // Re-commit the neighbour-array/mi_grid state for the final chosen partition's entire
-    // subtree. This is required (not just for a PARTITION_NONE leaf at this exact node) because
-    // testing later shapes (e.g. VERT, tested after HORZ) recurses into their own subblocks, which
-    // commit their own data into the same shared neighbour arrays/mi_grid as soon as they resolve
-    // to PARTITION_NONE - potentially overwriting data already committed by an earlier, ultimately
-    // winning shape's subblocks. Only skip this if no partition was found valid at all.
+    // Re-commit the neighbour-array/mi_grid state for the final chosen partition's subtree ONLY
+    // if it isn't already live. When a winning split partition was the last dirty shape searched
+    // (and SDP did not touch live arrays), every child svt_av2_pick_partition already committed
+    // its winning subtree into the live neighbour arrays, mi_grid, and recon_pic.
     if (pc_tree->partition != PARTITION_INVALID) {
-        md_update_all_neighbour_arrays_recursive(pcs, ctx, pc_tree);
+        const bool subtree_already_live = !sdp_touched_na && !pc_tree->intra_region &&
+            pc_tree->partition != PARTITION_NONE && pc_tree->partition == last_dirty_partition;
+        if (!subtree_already_live) {
+            md_update_all_neighbour_arrays_recursive(pcs, ctx, pc_tree);
+        }
         // remember this block's partition for its next visit in this pass
         if (reuse_prev) {
             uint8_t* const entry = prev_partition_entry(ctx, pc_tree);

@@ -13,6 +13,9 @@
 #include <stdlib.h>
 
 #include "enc_inter_prediction.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "svt_av2_debug_macros.h"
 #include "enc_intra_prediction.h"
 #include "avm_compat/av2/encoder/interp_search.h"
@@ -910,6 +913,410 @@ static bool tip_frame_copy(PictureControlSet* pcs, ModeDecisionContext* ctx, Mod
     return true;
 }
 
+// Fast 2-tap bilinear luma predictor for MD_STAGE_0 candidate screening (single & COMPOUND_AVERAGE).
+// Uses exact 1/16-pel weights (w0 + w1 = 16); max 2D intermediate is 255*16*16 + 128 = 65408 <= 65535 (uint16_t).
+static void mds0_bilinear_plane_lbd(const uint8_t* src, int src_stride, uint8_t* dst, int dst_stride, int bw, int bh,
+                                    int sx, int sy, bool avg) {
+    if (sx == 0 && sy == 0) {
+        if (!avg) {
+            for (int r = 0; r < bh; ++r) {
+                const uint8_t* s = src + r * src_stride;
+                uint8_t*       d = dst + r * dst_stride;
+#if defined(__aarch64__)
+                int c = 0;
+                for (; c + 32 <= bw; c += 32) {
+                    vst1q_u8(d + c, vld1q_u8(s + c));
+                    vst1q_u8(d + c + 16, vld1q_u8(s + c + 16));
+                }
+                for (; c + 16 <= bw; c += 16) {
+                    vst1q_u8(d + c, vld1q_u8(s + c));
+                }
+                for (; c + 8 <= bw; c += 8) {
+                    vst1_u8(d + c, vld1_u8(s + c));
+                }
+                for (; c < bw; ++c) {
+                    d[c] = s[c];
+                }
+#else
+                svt_memcpy(d, s, (size_t)bw);
+#endif
+            }
+        } else {
+            for (int r = 0; r < bh; ++r) {
+                const uint8_t* s = src + r * src_stride;
+                uint8_t*       d = dst + r * dst_stride;
+                int            c = 0;
+#if defined(__aarch64__)
+                for (; c + 32 <= bw; c += 32) {
+                    vst1q_u8(d + c, vrhaddq_u8(vld1q_u8(d + c), vld1q_u8(s + c)));
+                    vst1q_u8(d + c + 16, vrhaddq_u8(vld1q_u8(d + c + 16), vld1q_u8(s + c + 16)));
+                }
+                for (; c + 16 <= bw; c += 16) {
+                    vst1q_u8(d + c, vrhaddq_u8(vld1q_u8(d + c), vld1q_u8(s + c)));
+                }
+                for (; c + 8 <= bw; c += 8) {
+                    vst1_u8(d + c, vrhadd_u8(vld1_u8(d + c), vld1_u8(s + c)));
+                }
+#endif
+                for (; c < bw; ++c) {
+                    d[c] = (uint8_t)((d[c] + s[c] + 1) >> 1);
+                }
+            }
+        }
+        return;
+    }
+
+#if defined(__aarch64__)
+    // Fast single-instruction NEON vrhaddq_u8 paths for half-pel (sx==8 / sy==8), the dominant case on M7-M12.
+    if (sy == 0 && sx == 8) {
+        for (int r = 0; r < bh; ++r) {
+            const uint8_t* s = src + r * src_stride;
+            uint8_t*       d = dst + r * dst_stride;
+            int            c = 0;
+            if (!avg) {
+                for (; c + 32 <= bw; c += 32) {
+                    vst1q_u8(d + c, vrhaddq_u8(vld1q_u8(s + c), vld1q_u8(s + c + 1)));
+                    vst1q_u8(d + c + 16, vrhaddq_u8(vld1q_u8(s + c + 16), vld1q_u8(s + c + 17)));
+                }
+                for (; c + 16 <= bw; c += 16) {
+                    vst1q_u8(d + c, vrhaddq_u8(vld1q_u8(s + c), vld1q_u8(s + c + 1)));
+                }
+                for (; c + 8 <= bw; c += 8) {
+                    vst1_u8(d + c, vrhadd_u8(vld1_u8(s + c), vld1_u8(s + c + 1)));
+                }
+            } else {
+                for (; c + 16 <= bw; c += 16) {
+                    uint8x16_t p = vrhaddq_u8(vld1q_u8(s + c), vld1q_u8(s + c + 1));
+                    vst1q_u8(d + c, vrhaddq_u8(vld1q_u8(d + c), p));
+                }
+                for (; c + 8 <= bw; c += 8) {
+                    uint8x8_t p = vrhadd_u8(vld1_u8(s + c), vld1_u8(s + c + 1));
+                    vst1_u8(d + c, vrhadd_u8(vld1_u8(d + c), p));
+                }
+            }
+            for (; c < bw; ++c) {
+                uint8_t p = (uint8_t)((s[c] + s[c + 1] + 1) >> 1);
+                d[c]      = avg ? (uint8_t)((d[c] + p + 1) >> 1) : p;
+            }
+        }
+        return;
+    }
+    if (sx == 0 && sy == 8) {
+        for (int r = 0; r < bh; ++r) {
+            const uint8_t* s0 = src + r * src_stride;
+            const uint8_t* s1 = s0 + src_stride;
+            uint8_t*       d  = dst + r * dst_stride;
+            int            c  = 0;
+            if (!avg) {
+                for (; c + 32 <= bw; c += 32) {
+                    vst1q_u8(d + c, vrhaddq_u8(vld1q_u8(s0 + c), vld1q_u8(s1 + c)));
+                    vst1q_u8(d + c + 16, vrhaddq_u8(vld1q_u8(s0 + c + 16), vld1q_u8(s1 + c + 16)));
+                }
+                for (; c + 16 <= bw; c += 16) {
+                    vst1q_u8(d + c, vrhaddq_u8(vld1q_u8(s0 + c), vld1q_u8(s1 + c)));
+                }
+                for (; c + 8 <= bw; c += 8) {
+                    vst1_u8(d + c, vrhadd_u8(vld1_u8(s0 + c), vld1_u8(s1 + c)));
+                }
+            } else {
+                for (; c + 16 <= bw; c += 16) {
+                    uint8x16_t p = vrhaddq_u8(vld1q_u8(s0 + c), vld1q_u8(s1 + c));
+                    vst1q_u8(d + c, vrhaddq_u8(vld1q_u8(d + c), p));
+                }
+                for (; c + 8 <= bw; c += 8) {
+                    uint8x8_t p = vrhadd_u8(vld1_u8(s0 + c), vld1_u8(s1 + c));
+                    vst1_u8(d + c, vrhadd_u8(vld1_u8(d + c), p));
+                }
+            }
+            for (; c < bw; ++c) {
+                uint8_t p = (uint8_t)((s0[c] + s1[c] + 1) >> 1);
+                d[c]      = avg ? (uint8_t)((d[c] + p + 1) >> 1) : p;
+            }
+        }
+        return;
+    }
+    if (sx == 8 && sy == 8) {
+        uint8_t hprev8[128];
+        {
+            int c = 0;
+            for (; c + 16 <= bw; c += 16) {
+                vst1q_u8(hprev8 + c, vrhaddq_u8(vld1q_u8(src + c), vld1q_u8(src + c + 1)));
+            }
+            for (; c + 8 <= bw; c += 8) {
+                vst1_u8(hprev8 + c, vrhadd_u8(vld1_u8(src + c), vld1_u8(src + c + 1)));
+            }
+            for (; c < bw; ++c) {
+                hprev8[c] = (uint8_t)((src[c] + src[c + 1] + 1) >> 1);
+            }
+        }
+        for (int r = 0; r < bh; ++r) {
+            const uint8_t* s1 = src + (r + 1) * src_stride;
+            uint8_t*       d  = dst + r * dst_stride;
+            int            c  = 0;
+            for (; c + 16 <= bw; c += 16) {
+                uint8x16_t h1 = vrhaddq_u8(vld1q_u8(s1 + c), vld1q_u8(s1 + c + 1));
+                uint8x16_t h0 = vld1q_u8(hprev8 + c);
+                vst1q_u8(hprev8 + c, h1);
+                uint8x16_t p = vrhaddq_u8(h0, h1);
+                if (avg) {
+                    p = vrhaddq_u8(vld1q_u8(d + c), p);
+                }
+                vst1q_u8(d + c, p);
+            }
+            for (; c + 8 <= bw; c += 8) {
+                uint8x8_t h1 = vrhadd_u8(vld1_u8(s1 + c), vld1_u8(s1 + c + 1));
+                uint8x8_t h0 = vld1_u8(hprev8 + c);
+                vst1_u8(hprev8 + c, h1);
+                uint8x8_t p = vrhadd_u8(h0, h1);
+                if (avg) {
+                    p = vrhadd_u8(vld1_u8(d + c), p);
+                }
+                vst1_u8(d + c, p);
+            }
+            for (; c < bw; ++c) {
+                uint8_t h1 = (uint8_t)((s1[c] + s1[c + 1] + 1) >> 1);
+                uint8_t p  = (uint8_t)((hprev8[c] + h1 + 1) >> 1);
+                hprev8[c]  = h1;
+                d[c]       = avg ? (uint8_t)((d[c] + p + 1) >> 1) : p;
+            }
+        }
+        return;
+    }
+#endif
+
+    if (sy == 0) {
+        const uint8_t w0 = (uint8_t)(16 - sx);
+        const uint8_t w1 = (uint8_t)sx;
+#if defined(__aarch64__)
+        const uint8x8_t vw0 = vdup_n_u8(w0);
+        const uint8x8_t vw1 = vdup_n_u8(w1);
+#endif
+        for (int r = 0; r < bh; ++r) {
+            const uint8_t* s = src + r * src_stride;
+            uint8_t*       d = dst + r * dst_stride;
+            int            c = 0;
+#if defined(__aarch64__)
+            for (; c + 16 <= bw; c += 16) {
+                uint8x16_t a  = vld1q_u8(s + c);
+                uint8x16_t b  = vld1q_u8(s + c + 1);
+                uint16x8_t lo = vmlal_u8(vmull_u8(vget_low_u8(a), vw0), vget_low_u8(b), vw1);
+                uint16x8_t hi = vmlal_u8(vmull_u8(vget_high_u8(a), vw0), vget_high_u8(b), vw1);
+                uint8x16_t p  = vcombine_u8(vrshrn_n_u16(lo, 4), vrshrn_n_u16(hi, 4));
+                if (avg) {
+                    p = vrhaddq_u8(vld1q_u8(d + c), p);
+                }
+                vst1q_u8(d + c, p);
+            }
+            for (; c + 8 <= bw; c += 8) {
+                uint8x8_t  a  = vld1_u8(s + c);
+                uint8x8_t  b  = vld1_u8(s + c + 1);
+                uint16x8_t lo = vmlal_u8(vmull_u8(a, vw0), b, vw1);
+                uint8x8_t  p  = vrshrn_n_u16(lo, 4);
+                if (avg) {
+                    p = vrhadd_u8(vld1_u8(d + c), p);
+                }
+                vst1_u8(d + c, p);
+            }
+#endif
+            for (; c < bw; ++c) {
+                uint8_t p = (uint8_t)((s[c] * w0 + s[c + 1] * w1 + 8) >> 4);
+                d[c]      = avg ? (uint8_t)((d[c] + p + 1) >> 1) : p;
+            }
+        }
+        return;
+    }
+
+    if (sx == 0) {
+        const uint8_t w0 = (uint8_t)(16 - sy);
+        const uint8_t w1 = (uint8_t)sy;
+#if defined(__aarch64__)
+        const uint8x8_t vw0 = vdup_n_u8(w0);
+        const uint8x8_t vw1 = vdup_n_u8(w1);
+#endif
+        for (int r = 0; r < bh; ++r) {
+            const uint8_t* s0 = src + r * src_stride;
+            const uint8_t* s1 = s0 + src_stride;
+            uint8_t*       d  = dst + r * dst_stride;
+            int            c  = 0;
+#if defined(__aarch64__)
+            for (; c + 16 <= bw; c += 16) {
+                uint8x16_t a  = vld1q_u8(s0 + c);
+                uint8x16_t b  = vld1q_u8(s1 + c);
+                uint16x8_t lo = vmlal_u8(vmull_u8(vget_low_u8(a), vw0), vget_low_u8(b), vw1);
+                uint16x8_t hi = vmlal_u8(vmull_u8(vget_high_u8(a), vw0), vget_high_u8(b), vw1);
+                uint8x16_t p  = vcombine_u8(vrshrn_n_u16(lo, 4), vrshrn_n_u16(hi, 4));
+                if (avg) {
+                    p = vrhaddq_u8(vld1q_u8(d + c), p);
+                }
+                vst1q_u8(d + c, p);
+            }
+            for (; c + 8 <= bw; c += 8) {
+                uint8x8_t  a  = vld1_u8(s0 + c);
+                uint8x8_t  b  = vld1_u8(s1 + c);
+                uint16x8_t lo = vmlal_u8(vmull_u8(a, vw0), b, vw1);
+                uint8x8_t  p  = vrshrn_n_u16(lo, 4);
+                if (avg) {
+                    p = vrhadd_u8(vld1_u8(d + c), p);
+                }
+                vst1_u8(d + c, p);
+            }
+#endif
+            for (; c < bw; ++c) {
+                uint8_t p = (uint8_t)((s0[c] * w0 + s1[c] * w1 + 8) >> 4);
+                d[c]      = avg ? (uint8_t)((d[c] + p + 1) >> 1) : p;
+            }
+        }
+        return;
+    }
+
+    // 2D bilinear (sx > 0 && sy > 0): keep previous horizontal row in a tiny stack line (max bw = 128).
+    const uint16_t wx0 = (uint16_t)(16 - sx);
+    const uint16_t wx1 = (uint16_t)sx;
+    const uint16_t wy0 = (uint16_t)(16 - sy);
+    const uint16_t wy1 = (uint16_t)sy;
+    uint16_t       hprev[128];
+#if defined(__aarch64__)
+    const uint8x8_t  vwx0 = vdup_n_u8((uint8_t)wx0);
+    const uint8x8_t  vwx1 = vdup_n_u8((uint8_t)wx1);
+    const uint16x8_t vwy0 = vdupq_n_u16(wy0);
+    const uint16x8_t vwy1 = vdupq_n_u16(wy1);
+    {
+        int c = 0;
+        for (; c + 16 <= bw; c += 16) {
+            uint8x16_t a = vld1q_u8(src + c);
+            uint8x16_t b = vld1q_u8(src + c + 1);
+            vst1q_u16(hprev + c, vmlal_u8(vmull_u8(vget_low_u8(a), vwx0), vget_low_u8(b), vwx1));
+            vst1q_u16(hprev + c + 8, vmlal_u8(vmull_u8(vget_high_u8(a), vwx0), vget_high_u8(b), vwx1));
+        }
+        for (; c + 8 <= bw; c += 8) {
+            uint8x8_t a = vld1_u8(src + c);
+            uint8x8_t b = vld1_u8(src + c + 1);
+            vst1q_u16(hprev + c, vmlal_u8(vmull_u8(a, vwx0), b, vwx1));
+        }
+        for (; c < bw; ++c) {
+            hprev[c] = (uint16_t)(src[c] * wx0 + src[c + 1] * wx1);
+        }
+    }
+    for (int r = 0; r < bh; ++r) {
+        const uint8_t* s1 = src + (r + 1) * src_stride;
+        uint8_t*       d  = dst + r * dst_stride;
+        int            c  = 0;
+        for (; c + 16 <= bw; c += 16) {
+            uint8x16_t a    = vld1q_u8(s1 + c);
+            uint8x16_t b    = vld1q_u8(s1 + c + 1);
+            uint16x8_t hlo  = vmlal_u8(vmull_u8(vget_low_u8(a), vwx0), vget_low_u8(b), vwx1);
+            uint16x8_t hhi  = vmlal_u8(vmull_u8(vget_high_u8(a), vwx0), vget_high_u8(b), vwx1);
+            uint16x8_t plo  = vld1q_u16(hprev + c);
+            uint16x8_t phi  = vld1q_u16(hprev + c + 8);
+            vst1q_u16(hprev + c, hlo);
+            vst1q_u16(hprev + c + 8, hhi);
+            uint16x8_t vlo = vmlaq_u16(vmulq_u16(plo, vwy0), hlo, vwy1);
+            uint16x8_t vhi = vmlaq_u16(vmulq_u16(phi, vwy0), hhi, vwy1);
+            uint8x16_t p   = vcombine_u8(vrshrn_n_u16(vlo, 8), vrshrn_n_u16(vhi, 8));
+            if (avg) {
+                p = vrhaddq_u8(vld1q_u8(d + c), p);
+            }
+            vst1q_u8(d + c, p);
+        }
+        for (; c + 8 <= bw; c += 8) {
+            uint8x8_t  a   = vld1_u8(s1 + c);
+            uint8x8_t  b   = vld1_u8(s1 + c + 1);
+            uint16x8_t hlo = vmlal_u8(vmull_u8(a, vwx0), b, vwx1);
+            uint16x8_t plo = vld1q_u16(hprev + c);
+            vst1q_u16(hprev + c, hlo);
+            uint16x8_t vlo = vmlaq_u16(vmulq_u16(plo, vwy0), hlo, vwy1);
+            uint8x8_t  p   = vrshrn_n_u16(vlo, 8);
+            if (avg) {
+                p = vrhadd_u8(vld1_u8(d + c), p);
+            }
+            vst1_u8(d + c, p);
+        }
+        for (; c < bw; ++c) {
+            uint16_t hc = (uint16_t)(s1[c] * wx0 + s1[c + 1] * wx1);
+            uint8_t  p  = (uint8_t)((hprev[c] * wy0 + hc * wy1 + 128) >> 8);
+            hprev[c]    = hc;
+            d[c]        = avg ? (uint8_t)((d[c] + p + 1) >> 1) : p;
+        }
+    }
+#else
+    for (int c = 0; c < bw; ++c) {
+        hprev[c] = (uint16_t)(src[c] * wx0 + src[c + 1] * wx1);
+    }
+    for (int r = 0; r < bh; ++r) {
+        const uint8_t* s1 = src + (r + 1) * src_stride;
+        uint8_t*       d  = dst + r * dst_stride;
+        if (!avg) {
+            for (int c = 0; c < bw; ++c) {
+                uint16_t hc = (uint16_t)(s1[c] * wx0 + s1[c + 1] * wx1);
+                d[c]        = (uint8_t)((hprev[c] * wy0 + hc * wy1 + 128) >> 8);
+                hprev[c]    = hc;
+            }
+        } else {
+            for (int c = 0; c < bw; ++c) {
+                uint16_t hc = (uint16_t)(s1[c] * wx0 + s1[c + 1] * wx1);
+                uint8_t  p  = (uint8_t)((hprev[c] * wy0 + hc * wy1 + 128) >> 8);
+                hprev[c]    = hc;
+                d[c]        = (uint8_t)((d[c] + p + 1) >> 1);
+            }
+        }
+    }
+#endif
+}
+
+static bool try_mds0_fast_bilinear_lbd(ModeDecisionContext* ctx, PictureControlSet* pcs,
+                                       ModeDecisionCandidateBuffer* cand_bf, const InterPuParams* pu,
+                                       bool* used_subpel) {
+    if (ctx->md_stage != MD_STAGE_0 || pu->plane_from != AVM_PLANE_Y || pu->plane_to != AVM_PLANE_Y ||
+        pu->ibc_pred || pu->is_tip_pred || pu->ifs_runs || pu->bawp_stage || ctx->tmvp_rebuild ||
+        pcs->enc_mode < ENC_M5) {
+        return false;
+    }
+    MACROBLOCKD* const  xd   = &ctx->av2x->e_mbd;
+    MB_MODE_INFO* const mbmi = xd->mi[0];
+    if (mbmi->motion_mode != SIMPLE_TRANSLATION || is_interintra_pred(mbmi)) {
+        return false;
+    }
+    const bool is_comp = has_second_ref(mbmi);
+    if (is_comp) {
+        if (mbmi->interinter_comp.type != COMPOUND_AVERAGE || mbmi->comp_group_idx != 0 ||
+            mbmi->refinemv_flag || pcs->scs->refinemv_ctrls.enabled || pcs->scs->opfl_ctrls.refine) {
+            return false;
+        }
+    }
+    const int n_refs = is_comp ? 2 : 1;
+    for (int ref = 0; ref < n_refs; ++ref) {
+        if (av2_is_scaled(xd->block_ref_scale_factors[ref])) {
+            return false;
+        }
+        if (is_global_mv_block(mbmi, xd->global_motion[mbmi->ref_frame[ref]].wmtype)) {
+            return false;
+        }
+    }
+    const int bw = block_size_wide[pu->bsize];
+    const int bh = block_size_high[pu->bsize];
+    if (bw > 128) {
+        return false;
+    }
+    const int mi_x   = xd->mi_col * MI_SIZE;
+    const int mi_y   = xd->mi_row * MI_SIZE;
+    bool      subpel = false;
+    for (int ref = 0; ref < n_refs; ++ref) {
+        const PictureBufferDesc* ref_pic = svt_aom_get_ref_pic8_buffer(pcs, mbmi->ref_frame[ref]);
+        const MV                 mv_q4   = clamp_mv_to_umv_border_sb(xd, &mbmi->mv[ref].as_mv, bw, bh, 0, 0, 0);
+        const int                pos_x   = (mi_x << SUBPEL_BITS) + mv_q4.col;
+        const int                pos_y   = (mi_y << SUBPEL_BITS) + mv_q4.row;
+        const int                sx      = mv_q4.col & SUBPEL_MASK;
+        const int                sy      = mv_q4.row & SUBPEL_MASK;
+        subpel |= (sx != 0 || sy != 0);
+        const uint8_t* src = ref_pic->buffer[0] + (ptrdiff_t)(pos_y >> SUBPEL_BITS) * (ptrdiff_t)ref_pic->stride[0] +
+            (ptrdiff_t)(pos_x >> SUBPEL_BITS);
+        mds0_bilinear_plane_lbd(
+            src, (int)ref_pic->stride[0], cand_bf->pred->y_buffer, (int)cand_bf->pred->y_stride, bw, bh, sx, sy, ref == 1);
+    }
+    *used_subpel = subpel;
+    return true;
+}
+
 // 8-bit encodes predict at 8 bits, straight into cand_bf->pred (their TX path is 8-bit too), IntraBC from the 8-bit
 // recon. The interpolation filter search runs at 8 bits too. xd holds only the frame sizes the AVM prediction reads, the
 // pixels are read through the 8-bit views: no 16-bit buffer in the 8-bit MD.
@@ -977,7 +1384,7 @@ static void inter_pu_prediction_lbd(ModeDecisionContext* ctx, PictureControlSet*
             xd->plane[plane].pre[ref].buf8    = ref_pic->buffer[plane];
             xd->plane[plane].pre[ref].stride8 = ref_pic->stride[plane];
         }
-        for (int plane = pu->plane_from; plane <= pu->plane_to; ++plane) {
+        for (int plane = AVM_PLANE_Y; plane <= pu->plane_to; ++plane) {
             struct macroblockd_plane* pd = &xd->plane[plane];
             if (pu->is_tip_pred) {
                 const TIP* const          tip_ref = &pcs->ppcs->av2_cm->tip_ref;
@@ -1279,12 +1686,15 @@ SvtErrorType svt_aom_inter_pu_prediction_av2(uint8_t hbd_md, ModeDecisionContext
     if (rmv_count) {
         xd->svt_refinemv_cnt = rmv_cnt;
     }
+    bool fast_mds0_subpel = false;
     if (hbd_md) {
         inter_pu_prediction_hbd(ctx, pcs, cand_bf, &pu);
     } else {
         // 10-bit encodes always use the 16-bit MD
         assert(ctx->encoder_bit_depth == SVT_EIGHT_BIT);
-        inter_pu_prediction_lbd(ctx, pcs, cand_bf, &pu);
+        if (!try_mds0_fast_bilinear_lbd(ctx, pcs, cand_bf, &pu, &fast_mds0_subpel)) {
+            inter_pu_prediction_lbd(ctx, pcs, cand_bf, &pu);
+        }
     }
     if (rmv_count) {
         xd->svt_refinemv_cnt = NULL;
@@ -1302,6 +1712,7 @@ SvtErrorType svt_aom_inter_pu_prediction_av2(uint8_t hbd_md, ModeDecisionContext
     // A chroma-only prediction keeps the luma prediction, and so its flag
     if (!ctx->uv_inter_comp_only) {
         cand_bf->pred_without_opfl = xd->svt_opfl_skipped != 0 || ctx->tip_md0_approx;
+        cand_bf->pred_fast_mds0    = fast_mds0_subpel;
     }
     xd->svt_skip_opfl = 0;
     return SVT_ErrorNone;

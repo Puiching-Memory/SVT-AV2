@@ -584,10 +584,11 @@ typedef void (*ConvolveLbdFunc)(const uint8_t *src, int32_t src_stride, uint8_t 
 
 // The SIMD kernels cover the AV1 widths: powers of two up to 128 columns. Wider blocks (256) and the refinemv search
 // widths (24) are built in such parts.
-static void convolve_lbd_split(ConvolveLbdFunc convolve, const uint8_t *src, int src_stride, uint8_t *dst,
-                               int dst_stride, const int w, const int h, const SV1_InterpFilterParams *filter_params_x,
-                               const SV1_InterpFilterParams *filter_params_y, const int subpel_x_qn,
-                               const int subpel_y_qn, ConvolveParams *conv_params) {
+static AOM_FORCE_INLINE void convolve_lbd_split(ConvolveLbdFunc convolve, const uint8_t *src, int src_stride,
+                                                uint8_t *dst, int dst_stride, const int w, const int h,
+                                                const SV1_InterpFilterParams *filter_params_x,
+                                                const SV1_InterpFilterParams *filter_params_y, const int subpel_x_qn,
+                                                const int subpel_y_qn, ConvolveParams *conv_params) {
     ConvolveParams params = *conv_params;
     for (int x = 0, step; x < w; x += step) {
         step = AVMMIN(w - x, 128);
@@ -607,16 +608,10 @@ static void convolve_lbd_split(ConvolveLbdFunc convolve, const uint8_t *src, int
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-#define SVT_FACADE_COLD __attribute__((noinline, cold))
-#else
-#define SVT_FACADE_COLD
-#endif
-
-static SVT_FACADE_COLD void convolve_2d_facade_compound_lbd_split(
-    const uint8_t *src, int src_stride, uint8_t *dst, int dst_stride, const int w, const int h,
-    const InterpFilterParams *filter_params_x, const InterpFilterParams *filter_params_y, const int subpel_x_qn,
-    const int subpel_y_qn, ConvolveParams *params) {
+static void convolve_2d_facade_compound_lbd_split(const uint8_t *src, int src_stride, uint8_t *dst, int dst_stride,
+                                                  const int w, const int h, const InterpFilterParams *filter_params_x,
+                                                  const InterpFilterParams *filter_params_y, const int subpel_x_qn,
+                                                  const int subpel_y_qn, ConvolveParams *params) {
     const bool                   need_x = subpel_x_qn != 0;
     const bool                   need_y = subpel_y_qn != 0;
     const SV1_InterpFilterParams fx     = lbd_filter_params(filter_params_x, w, filter_params_y, h);
@@ -635,10 +630,10 @@ static SVT_FACADE_COLD void convolve_2d_facade_compound_lbd_split(
     convolve_lbd_split(convolve, src, src_stride, dst, dst_stride, w, h, &fx, &fy, subpel_x_qn, subpel_y_qn, params);
 }
 
-static SVT_FACADE_COLD void convolve_2d_facade_single_lbd_split(
-    const uint8_t *src, int src_stride, uint8_t *dst, int dst_stride, const int w, const int h,
-    const InterpFilterParams *filter_params_x, const InterpFilterParams *filter_params_y, const int subpel_x_qn,
-    const int subpel_y_qn, ConvolveParams *conv_params) {
+static void convolve_2d_facade_single_lbd_split(const uint8_t *src, int src_stride, uint8_t *dst, int dst_stride,
+                                                const int w, const int h, const InterpFilterParams *filter_params_x,
+                                                const InterpFilterParams *filter_params_y, const int subpel_x_qn,
+                                                const int subpel_y_qn, ConvolveParams *conv_params) {
     const bool                   need_x = subpel_x_qn != 0;
     const bool                   need_y = subpel_y_qn != 0;
     const SV1_InterpFilterParams fx     = lbd_filter_params(filter_params_x, w, filter_params_y, h);
@@ -653,6 +648,17 @@ static SVT_FACADE_COLD void convolve_2d_facade_single_lbd_split(
     } else {
         assert(need_x && need_y);
         convolve = svt_av2_convolve_2d_sr;
+    }
+    // Fast-path common RefineMV padded widths (24 = 16+8, 12 = 8+4, 20 = 16+4) without bit-twiddling loop
+    if (w == 24) {
+        convolve(src, src_stride, dst, dst_stride, 16, h, &fx, &fy, subpel_x_qn, subpel_y_qn, conv_params);
+        convolve(src + 16, src_stride, dst + 16, dst_stride, 8, h, &fx, &fy, subpel_x_qn, subpel_y_qn, conv_params);
+        return;
+    }
+    if (w == 12) {
+        convolve(src, src_stride, dst, dst_stride, 8, h, &fx, &fy, subpel_x_qn, subpel_y_qn, conv_params);
+        convolve(src + 8, src_stride, dst + 8, dst_stride, 4, h, &fx, &fy, subpel_x_qn, subpel_y_qn, conv_params);
+        return;
     }
     convolve_lbd_split(
         convolve, src, src_stride, dst, dst_stride, w, h, &fx, &fy, subpel_x_qn, subpel_y_qn, conv_params);

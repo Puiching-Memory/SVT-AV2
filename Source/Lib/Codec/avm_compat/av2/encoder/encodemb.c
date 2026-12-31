@@ -15,6 +15,7 @@
 // #include "config/av2_rtcd.h"
 #include "config/avm_dsp_rtcd.h"
 #include "common_dsp_rtcd.h"
+#include "aom_dsp_rtcd.h"
 
 #include "avm_dsp/bitwriter.h"
 // #include "avm_dsp/quantize.h"
@@ -1109,9 +1110,11 @@ static void encode_block(ModeDecisionContext* md_ctx, int plane, int block, int 
             plane ? av2_get_cctx_type(xd, blk_row, blk_col) : CCTX_NONE;
         TXB_CTX svt_txb_ctx;
         get_txb_ctx(plane_bsize, tx_size, plane, a, l, &svt_txb_ctx, 0 /*enable_fsc*/);
-        dummy_rate_cost = av2_cost_coeffs_txb(
-            cm, x, plane, block, tx_size, tx_type, svt_cctx_type, &svt_txb_ctx,
-            is_reduced_tx_set_used(cm, svt_plane_type));
+        dummy_rate_cost = (md_ctx->rate_est_ctrls.coeff_rate_est_lvl >= 2)
+            ? av2_cost_coeffs_txb_fast(cm, x, plane, block, tx_size, tx_type, svt_cctx_type, &svt_txb_ctx,
+                                       is_reduced_tx_set_used(cm, svt_plane_type))
+            : av2_cost_coeffs_txb(cm, x, plane, block, tx_size, tx_type, svt_cctx_type, &svt_txb_ctx,
+                                  is_reduced_tx_set_used(cm, svt_plane_type));
     }
 #endif
     } else {
@@ -1162,14 +1165,24 @@ static void encode_block(ModeDecisionContext* md_ctx, int plane, int block, int 
 
   if (p->eobs[block] || recon_with_cctx) {
     *(args->skip) = 0;
-    av2_inverse_transform_block_px(
-        xd, dqcoeff, plane, tx_type, tx_size, blk_row, blk_col,
-        (plane == 0 || !is_cctx_allowed(cm, xd) || !recon_with_cctx)
-            ? p->eobs[block]
-            : max_chroma_eob,
-        replace_adst_by_ddt(cm->seq_params.enable_inter_ddt,
-                            cm->features.allow_screen_content_tools, xd),
-        cm->features.reduced_tx_set_used);
+    if (dry_run == OUTPUT_ENABLED) {
+      av2_inverse_transform_block_px(
+          xd, dqcoeff, plane, tx_type, tx_size, blk_row, blk_col,
+          (plane == 0 || !is_cctx_allowed(cm, xd) || !recon_with_cctx)
+              ? p->eobs[block]
+              : max_chroma_eob,
+          replace_adst_by_ddt(cm->seq_params.enable_inter_ddt,
+                              cm->features.allow_screen_content_tools, xd),
+          cm->features.reduced_tx_set_used);
+    } else if (plane == 0 && !recon_with_cctx) {
+      // Parseval transform-domain distortion reduction (Q4 = pixel_sse << 4), avoiding ITX + spatial SSE in PD0.
+      const tran_low_t *const coeff = p->coeff + BLOCK_OFFSET(block);
+      int64_t ssz = 0;
+      const int64_t err = svt_av2_block_error(coeff, dqcoeff, av2_get_max_eob(tx_size), &ssz);
+      const int shift = (MAX_TX_SCALE - av2_get_tx_scale(tx_size)) * 2;
+      const int64_t diff = ssz - err;
+      x->svt_tx_dist_delta_q4 += (shift >= 0) ? (diff >> shift) : (diff << (-shift));
+    }
   }
 
   if (p->eobs[block] == 0 && plane == 0) {
