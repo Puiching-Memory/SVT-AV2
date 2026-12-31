@@ -543,6 +543,7 @@ static avm_variance_fn_ptr_t svt_avm_vfp_by_bsize_bits10[BLOCK_SIZES_ALL];
 #define LBD_BFP_WRAPPER(WIDTH, HEIGHT)                                                              \
     svt_avm_vfp_lbd_by_bsize[BLOCK_##WIDTH##X##HEIGHT].sdf    = svt_aom_sad##WIDTH##x##HEIGHT;      \
     svt_avm_vfp_lbd_by_bsize[BLOCK_##WIDTH##X##HEIGHT].vf     = svt_aom_variance##WIDTH##x##HEIGHT; \
+    svt_avm_vfp_lbd_by_bsize[BLOCK_##WIDTH##X##HEIGHT].svf    = svt_aom_sub_pixel_variance##WIDTH##x##HEIGHT; \
     svt_avm_vfp_lbd_by_bsize[BLOCK_##WIDTH##X##HEIGHT].sdx4df = svt_aom_sad##WIDTH##x##HEIGHT##x4d;
 
 #define LBD_MBFP_WRAPPER(WIDTH, HEIGHT)                                                         \

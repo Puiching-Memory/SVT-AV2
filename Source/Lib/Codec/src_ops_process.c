@@ -679,6 +679,9 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
 
         int64_t best_inter_cost = INT64_MAX;
         int64_t best_intra_cost = INT64_MAX;
+        bool    src_tx_reusable = false;
+        uint16_t src_eob        = 0;
+        int64_t src_rate_cost   = 0;
         // Intra search: redone in every TPL group with recon neighbours (they change per group); with source
         // neighbours later groups reuse the first result
         if (!intra_use_recon_neighbours && pcs->tpl_src_data_ready) {
@@ -789,14 +792,75 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
                     }
                 }
 
+                // Fast 8-bit FULL_PEL SAD path: bypass 48x48 16-bit patch copy and subpel search tree entirely.
+                const bool fast_fp_sad = (pcs->tpl_ctrls.subpel_depth == FULL_PEL &&
+                                          pcs->tpl_ctrls.use_sad_in_src_search && bd == 8 && !src_pic->packed_flag &&
+                                          !ref_pic_ptr->packed_flag);
+                int          best_cand = 0;
+                MV           rel_mv    = {0, 0};
+                unsigned int best_err  = UINT32_MAX;
+                const uint16_t* ref_patch  = patch;
+                int             ref_stride = TPL_INTER_STRIDE;
+
+                if (fast_fp_sad) {
+                    const uint8_t* const src8 = src_pic->y_buffer + mb_origin_y * src_pic->y_stride + mb_origin_x;
+                    const int            rb   = ref_pic_ptr->border;
+                    for (int i = 0; i < cand_count; i++) {
+                        const int rx = (int)mb_origin_x + (cand_x[i] >> 3);
+                        const int ry = (int)mb_origin_y + (cand_y[i] >> 3);
+                        unsigned int err;
+                        if (rx >= -rb && rx + (int)size <= (int)ref_pic_ptr->width + rb && ry >= -rb &&
+                            ry + (int)size <= (int)ref_pic_ptr->height + rb) {
+                            err = svt_nxm_sad_kernel(src8,
+                                                     src_pic->y_stride,
+                                                     ref_pic_ptr->y_buffer + (ptrdiff_t)ry * ref_pic_ptr->y_stride + rx,
+                                                     ref_pic_ptr->y_stride,
+                                                     size,
+                                                     size);
+                        } else {
+                            ref_patch = tpl_load_ref_patch(ref_pic_ptr, rx, ry, size, patch, &ref_stride);
+                            err = vfp->sdf(src16, size, ref_patch + TPL_INTER_MARGIN * ref_stride + TPL_INTER_MARGIN, ref_stride);
+                        }
+                        if (err < best_err) {
+                            best_err  = err;
+                            best_cand = i;
+                        }
+                    }
+                    Mv best_mv             = {{cand_x[best_cand], cand_y[best_cand]}};
+                    ref_mvs[ref].as_mv.row = best_mv.y;
+                    ref_mvs[ref].as_mv.col = best_mv.x;
+                    inter_cost             = (int64_t)best_err;
+
+                    if (inter_cost < best_inter_cost) {
+                        const int rx = (int)mb_origin_x + (best_mv.x >> 3);
+                        const int ry = (int)mb_origin_y + (best_mv.y >> 3);
+                        if (rx >= -rb && rx + (int)size <= (int)ref_pic_ptr->width + rb && ry >= -rb &&
+                            ry + (int)size <= (int)ref_pic_ptr->height + rb) {
+                            for (uint32_t r = 0; r < size; r++) {
+                                const uint8_t* rp = ref_pic_ptr->y_buffer + (ptrdiff_t)(ry + (int)r) * ref_pic_ptr->y_stride + rx;
+                                uint16_t*      dp = best_pred16 + r * size;
+                                for (uint32_t c = 0; c < size; c++) {
+                                    dp[c] = rp[c];
+                                }
+                            }
+                        } else {
+                            ref_patch = tpl_load_ref_patch(ref_pic_ptr, rx, ry, size, patch, &ref_stride);
+                            const uint16_t* pred = ref_patch + TPL_INTER_MARGIN * ref_stride + TPL_INTER_MARGIN;
+                            for (uint32_t r = 0; r < size; r++) {
+                                memcpy(best_pred16 + r * size, pred + r * ref_stride, size * sizeof(*pred));
+                            }
+                        }
+                        best_ref_poc    = pcs->tpl_data.tpl_ref_ds_ptr_array[ref].picture_number;
+                        best_rf_idx     = ref;
+                        best_inter_cost = inter_cost;
+                        final_best_mv   = best_mv;
+                    }
+                    continue;
+                }
+
                 // Perform sub-pel search from each start point; the candidate with the lowest error wins. A +/-2 pel range keeps
                 // the search and filter taps within the patch margin (the patch load clamps to the padded reference).
                 const SubpelMvLimits limits    = {.col_min = -16, .col_max = 16, .row_min = -16, .row_max = 16};
-                int                  best_cand = 0;
-                MV                   rel_mv    = {0, 0};
-                unsigned int         best_err  = UINT32_MAX;
-                const uint16_t*      ref_patch  = patch;
-                int                  ref_stride = TPL_INTER_STRIDE;
                 for (int i = 0; i < cand_count; i++) {
                     ref_patch = tpl_load_ref_patch(ref_pic_ptr,
                                                    (int)mb_origin_x + (cand_x[i] >> 3),
@@ -875,6 +939,9 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
                 int64_t rate_cost    = pcs->tpl_ctrls.compute_rate ? rate_estimator(qcoeff, eob, tx_size) : 0;
                 tpl_stats.srcrf_rate = rate_cost;
                 tpl_stats.srcrf_dist = recon_error << TPL_DEP_COST_SCALE_LOG2;
+                src_eob              = eob;
+                src_rate_cost        = rate_cost;
+                src_tx_reusable      = true;
             }
             if (scs->tpl_lad_mg > 0) {
                 //store src based stats
@@ -904,56 +971,63 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
             tpl_src_stats_buffer->best_intra_cost = best_intra_cost;
         }
 
-        //Recon path
-        if (best_mode == SV1_NEWMV) {
-            // inter recon with rec_picture as reference pic
-            uint64_t ref_poc = best_ref_poc;
-
-            if (pcs->tpl_data.ref_in_slide_window[best_rf_idx]) {
-                uint32_t ref_frame_idx = 0;
-                while (ref_frame_idx < MAX_TPL_LA_SW && enc_ctx->poc_map_idx[ref_frame_idx] != ref_poc) {
-                    ref_frame_idx++;
-                }
-                assert(ref_frame_idx != MAX_TPL_LA_SW);
-                ref_pic_ptr = enc_ctx->mc_flow_rec_picture_buffer[ref_frame_idx];
-            } else {
-                ref_pic_ptr = (PictureBufferDesc*)pcs->tpl_data.tpl_ref_ds_ptr_array[best_rf_idx].picture_ptr;
-            }
-            tpl_inter_pred_from_ref(ref_pic_ptr, &sf, mb_origin_x, mb_origin_y, size, final_best_mv, bd, patch, dst16);
+        uint16_t eob       = 0;
+        int64_t  rate_cost = 0;
+        // When inter picked a reference outside the sliding window, recon ref == src ref (bit-identical pred & TX).
+        if (best_mode == SV1_NEWMV && src_tx_reusable && !pcs->tpl_data.ref_in_slide_window[best_rf_idx]) {
+            memcpy(dst16, best_pred16, size * size * sizeof(*dst16));
+            eob       = src_eob;
+            rate_cost = src_rate_cost;
         } else {
-            // intra recon; the intra search already loaded the recon neighbours
-            if (disable_intra_pred || !intra_use_recon_neighbours) {
-                tpl_intra_neighbors(recon_pic,
-                                    mb_origin_x,
-                                    mb_origin_y,
-                                    size,
-                                    input_pic->width,
-                                    input_pic->height,
-                                    bd,
-                                    above16,
-                                    left16);
+            //Recon path
+            if (best_mode == SV1_NEWMV) {
+                // inter recon with rec_picture as reference pic
+                uint64_t ref_poc = best_ref_poc;
+
+                if (pcs->tpl_data.ref_in_slide_window[best_rf_idx]) {
+                    uint32_t ref_frame_idx = 0;
+                    while (ref_frame_idx < MAX_TPL_LA_SW && enc_ctx->poc_map_idx[ref_frame_idx] != ref_poc) {
+                        ref_frame_idx++;
+                    }
+                    assert(ref_frame_idx != MAX_TPL_LA_SW);
+                    ref_pic_ptr = enc_ctx->mc_flow_rec_picture_buffer[ref_frame_idx];
+                } else {
+                    ref_pic_ptr = (PictureBufferDesc*)pcs->tpl_data.tpl_ref_ds_ptr_array[best_rf_idx].picture_ptr;
+                }
+                tpl_inter_pred_from_ref(ref_pic_ptr, &sf, mb_origin_x, mb_origin_y, size, final_best_mv, bd, patch, dst16);
+            } else {
+                // intra recon; the intra search already loaded the recon neighbours
+                if (disable_intra_pred || !intra_use_recon_neighbours) {
+                    tpl_intra_neighbors(recon_pic,
+                                        mb_origin_x,
+                                        mb_origin_y,
+                                        size,
+                                        input_pic->width,
+                                        input_pic->height,
+                                        bd,
+                                        above16,
+                                        left16);
+                }
+                tpl_av2_intra_pred(pcs->av2_cm,
+                                   bd,
+                                   intra_dc_sad_path ? DC_PRED : best_intra_mode,
+                                   tx_size,
+                                   mb_origin_x,
+                                   mb_origin_y,
+                                   input_pic->width,
+                                   input_pic->height,
+                                   above16,
+                                   left16,
+                                   dst16,
+                                   size);
             }
-            tpl_av2_intra_pred(pcs->av2_cm,
-                               bd,
-                               intra_dc_sad_path ? DC_PRED : best_intra_mode,
-                               tx_size,
-                               mb_origin_x,
-                               mb_origin_y,
-                               input_pic->width,
-                               input_pic->height,
-                               above16,
-                               left16,
-                               dst16,
-                               size);
+
+            avm_highbd_subtract_block(size, size, src_diff, size, src16, size, dst16, size, bd);
+            tpl_fwd_txfm(src_diff, size, coeff, tx_size, bd);
+
+            get_quantize_error(&mb_plane, bd, coeff, qcoeff, dqcoeff, tx_size, &eob, &recon_error, &sse);
+            rate_cost = pcs->tpl_ctrls.compute_rate ? rate_estimator(qcoeff, eob, tx_size) : 0;
         }
-
-        avm_highbd_subtract_block(size, size, src_diff, size, src16, size, dst16, size, bd);
-        tpl_fwd_txfm(src_diff, size, coeff, tx_size, bd);
-
-        uint16_t eob = 0;
-
-        get_quantize_error(&mb_plane, bd, coeff, qcoeff, dqcoeff, tx_size, &eob, &recon_error, &sse);
-        int64_t rate_cost = pcs->tpl_ctrls.compute_rate ? rate_estimator(qcoeff, eob, tx_size) : 0;
 
         if (!disable_intra_pred || (pcs->tpl_data.is_ref)) {
             if (eob) {

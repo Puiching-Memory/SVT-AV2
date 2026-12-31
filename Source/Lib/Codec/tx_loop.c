@@ -399,7 +399,7 @@ static void uv_txfm_rd(ModeDecisionContext* ctx, AV2_COMMON* cm, ModeDecisionCan
                        BLOCK_SIZE uv_bsize, uint64_t* out_dist, int* out_rate, uint64_t* out_sse) {
     MACROBLOCK* const x                = ctx->av2x;
     const uint8_t     saved_enable_ist = x->e_mbd.enable_ist;
-    const int         skip_trellis     = !ctx->mds_do_rdoq;
+    const int         skip_trellis     = !(ctx->mds_do_rdoq && !ctx->rdoq_ctrls.skip_uv);
     RD_STATS          rd_stats_u, rd_stats_v;
     aim_xd_dst_to(ctx, &x->e_mbd, cand_bf->pred, AVM_PLANE_U, AVM_PLANE_V);
     if (ctx->cctx_ctrls.enabled && is_cctx_allowed(cm, &x->e_mbd)) {
@@ -454,8 +454,15 @@ static void cfl_predict_and_txfm_rd(ModeDecisionContext* ctx, AV2_COMMON* cm, BL
         dst8->buf8 = ctx->cfl_temp_chroma_recon8 + CFL_NBR_CHROMA_MARGIN * dst8->stride8 + CFL_NBR_CHROMA_MARGIN;
         av2_cfl_load_dc_pred_lbd(xd, dst8->buf8, dst8->stride8, cfl_tx, cfl_plane);
         av2_cfl_predict_lbd(cfl->ac_buf_q3, dst8->buf8, dst8->stride8, alpha_q3, uv_w, uv_h);
-        av2_txfm_rd_in_plane(
-            x, cm, &txfm_rd_stats, ref_best_rd, 0, cfl_plane + 1, uv_bsize, FTXS_NONE, !ctx->mds_do_rdoq);
+        av2_txfm_rd_in_plane(x,
+                             cm,
+                             &txfm_rd_stats,
+                             ref_best_rd,
+                             0,
+                             cfl_plane + 1,
+                             uv_bsize,
+                             FTXS_NONE,
+                             !(ctx->mds_do_rdoq && !ctx->rdoq_ctrls.skip_uv));
     } else {
         uint16_t* const dst    = xd->plane[cfl_plane + 1].dst.buf;
         const int       stride = xd->plane[cfl_plane + 1].dst.stride;
@@ -467,8 +474,15 @@ static void cfl_predict_and_txfm_rd(ModeDecisionContext* ctx, AV2_COMMON* cm, BL
         } else {
             av2_cfl_get_predict_hbd_fn(cfl_tx)(cfl->ac_buf_q3, dst, stride, alpha_q3, xd->bd);
         }
-        av2_txfm_rd_in_plane(
-            x, cm, &txfm_rd_stats, ref_best_rd, 0, cfl_plane + 1, uv_bsize, FTXS_NONE, !ctx->mds_do_rdoq);
+        av2_txfm_rd_in_plane(x,
+                             cm,
+                             &txfm_rd_stats,
+                             ref_best_rd,
+                             0,
+                             cfl_plane + 1,
+                             uv_bsize,
+                             FTXS_NONE,
+                             !(ctx->mds_do_rdoq && !ctx->rdoq_ctrls.skip_uv));
     }
     xd->enable_ist = saved_enable_ist;
     *out_dist      = (uint64_t)txfm_rd_stats.dist;
@@ -965,7 +979,7 @@ static void cfl_win_capture(ModeDecisionContext* ctx, MACROBLOCK* x, TxSize tx_s
     ctx->cfl_win_eob[1]    = ctx->avm_eob.v[0];
     ctx->cfl_win_block     = 0;
     ctx->cfl_win_tx_size   = tx_size;
-    ctx->cfl_win_trellised = ctx->mds_do_rdoq;
+    ctx->cfl_win_trellised = ctx->mds_do_rdoq && !ctx->rdoq_ctrls.skip_uv;
     ctx->cfl_win_valid     = true;
 }
 
@@ -1556,7 +1570,7 @@ static void av2_encode_intra_planes(PictureControlSet* pcs, ModeDecisionContext*
         }
     }
 
-    const TRELLIS_OPT_TYPE uv_optimize_b = ctx->mds_do_rdoq ? FULL_TRELLIS_OPT : NO_TRELLIS_OPT;
+    const TRELLIS_OPT_TYPE uv_optimize_b = (ctx->mds_do_rdoq && !ctx->rdoq_ctrls.skip_uv) ? FULL_TRELLIS_OPT : NO_TRELLIS_OPT;
     if (ctx->mds_do_chroma && xd->is_chroma_ref) {
         copy_cand_pred_to_cand_recon(ctx, xd, cand_bf, AVM_PLANE_U, AVM_PLANE_V);
         aim_xd_dst_to(ctx, xd, cand_bf->recon, AVM_PLANE_U, AVM_PLANE_V);
@@ -1734,15 +1748,22 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
         const bool rebuild_fast_mds0 = cand_bf->pred_fast_mds0 &&
             (ctx->pd_pass != PD_PASS_0 || pcs->enc_mode <= ENC_M5);
         const bool need_luma_pred = ctx->mds_do_ifs || (cand_bf->pred_without_opfl && !ctx->mds_skip_opfl) ||
-            rebuild_fast_mds0;
+            rebuild_fast_mds0 || cand_bf->pred_deferred;
         const bool need_chroma_pred = ctx->mds_do_chroma && xd->is_chroma_ref;
         if (need_luma_pred || need_chroma_pred) {
             const bool uv_only = !need_luma_pred && need_chroma_pred && !ctx->hbd_md && !mbmi->refinemv_flag &&
                 !mbmi->bawp_flag[0] && !is_tip_ref_frame(mbmi->ref_frame[0]) &&
                 !is_intrabc_block(&cand->mbmi, xd->tree_type) && !is_interintra_pred(mbmi);
+            const uint64_t keep_sse = (!uv_only && cand_bf->pred_deferred && !cand_bf->pred_fast_mds0 &&
+                                       !ctx->mds_do_ifs && !(cand_bf->pred_without_opfl && !ctx->mds_skip_opfl))
+                ? cand_bf->mds0_y_sse
+                : UINT64_MAX;
             ctx->uv_inter_comp_only = uv_only;
             product_prediction_fun_table[1](ctx->hbd_md, ctx, pcs, cand_bf);
             ctx->uv_inter_comp_only = false;
+            if (keep_sse != UINT64_MAX) {
+                cand_bf->mds0_y_sse = keep_sse;
+            }
         }
     } else if (ctx->mds_do_chroma) {
         ctx->uv_intra_comp_only = true;
@@ -1766,6 +1787,9 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
     uint64_t pred_sse_u = 0;
     uint64_t pred_sse_v = 0;
     uint64_t pred_sse   = 0;
+    uint64_t pred_u_rd  = 0;
+    uint64_t pred_v_rd  = 0;
+    uint64_t uv_scale   = 1;
     bool     skip_uv_tx = false;
 
     // For inter blocks without BAWP chroma search, compute pred_sse before av2_encode_sb so
@@ -1775,20 +1799,38 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
         PictureBufferDesc*  src = ctx->hbd_md ? pcs->input_frame16bit : pcs->ppcs->enhanced_pic;
         const uint32_t      y_w = md_dist_extent(pcs, 0, 0, ctx->blk_org_x, ctx->blk_geom->bwidth);
         const uint32_t      y_h = md_dist_extent(pcs, 0, 1, ctx->blk_org_y, ctx->blk_geom->bheight);
-        pred_sse_y              = spatial_full_dist_type_fun(src->y_buffer,
-                                                input_origin_index,
-                                                src->y_stride,
-                                                cand_bf->pred->y_buffer,
-                                                0,
-                                                cand_bf->pred->y_stride,
-                                                y_w,
-                                                y_h);
+        if (!ctx->hbd_md && cand_bf->mds0_y_sse != UINT64_MAX && y_w == ctx->blk_geom->bwidth &&
+            y_h == ctx->blk_geom->bheight) {
+            pred_sse_y = cand_bf->mds0_y_sse;
+        } else {
+            pred_sse_y = spatial_full_dist_type_fun(src->y_buffer,
+                                                    input_origin_index,
+                                                    src->y_stride,
+                                                    cand_bf->pred->y_buffer,
+                                                    0,
+                                                    cand_bf->pred->y_stride,
+                                                    y_w,
+                                                    y_h);
+        }
         pred_sse = pred_sse_y;
+        const uint32_t y_area = y_w * y_h;
+        // Parseval sqrt(area/64) scaling: energy spread over K ~ sqrt(N) modes requires K*bits RD energy to beat skip_txfm.
+        const uint64_t y_scale = (y_area >= 4096) ? 8
+            : (y_area >= 2048)                    ? 6
+            : (y_area >= 1024)                    ? 4
+            : (y_area >= 512)                     ? 3
+            : (y_area >= 256)                     ? 2
+                                                  : 1;
         if (has_uv_eval) {
             const uint32_t uv_w = md_dist_extent(
                 pcs, 1, 0, ctx->round_origin_x >> get_chroma_ssx(ctx->color_format), (uint32_t)blk_width_uv);
             const uint32_t uv_h = md_dist_extent(
                 pcs, 1, 1, ctx->round_origin_y >> get_chroma_ssy(ctx->color_format), (uint32_t)blk_height_uv);
+            const uint32_t uv_area = uv_w * uv_h;
+            uv_scale               = (uv_area >= 256) ? 4
+                : (uv_area >= 128)                    ? 3
+                : (uv_area >= 64)                     ? 2
+                                                      : 1;
             pred_sse_u = spatial_full_dist_type_fun(src->u_buffer,
                                                     input_cb_origin_in_index,
                                                     src->u_stride,
@@ -1810,36 +1852,35 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
 
         const bool is_lossless = xd->lossless[mbmi->segment_id] != 0;
         const bool is_ibc      = is_intrabc_block(&cand->mbmi, xd->tree_type);
+        const bool pd0_zero_tx = ctx->pd_pass == PD_PASS_0 && ctx->pd0_zero_tx && !has_uv_eval && !is_lossless && !is_ibc;
         uint64_t   y_rd_th     = 0;
         uint64_t   uv_rd_th    = 0;
-        if (!is_lossless && !is_ibc) {
+        if (!is_lossless && !is_ibc && !pd0_zero_tx) {
             const uint8_t sc_lvl = pcs->tx_shortcut_level;
-            // In RDCOST units, 1 bit of rate costs `rdmult`, while distortion is `(sse_8bit << 4) << RDDIV_BITS`.
-            // Coding any non-zero TU costs >= 4.5-6 bits, so pred_sse below 2-4 bits rarely beats skip_txfm.
-            const uint64_t y_bits = (ctx->pd_pass == PD_PASS_0) ? 3
-                : (pcs->enc_mode >= ENC_M12)                    ? 8
-                : (pcs->enc_mode >= ENC_M11)                    ? 6
-                : (sc_lvl >= 3)                                 ? 4
-                : (sc_lvl == 2)                                 ? 3
-                : (sc_lvl == 1)                                 ? 2
-                                                                : 0;
-            const uint64_t uv_bits = (pcs->enc_mode >= ENC_M12) ? 10
-                : (pcs->enc_mode >= ENC_M11)                    ? 8
-                : (sc_lvl >= 3)                                 ? 5
-                : (sc_lvl == 2)                                 ? 4
-                : (sc_lvl == 1)                                 ? 3
-                                                                : 0;
-            y_rd_th  = (uint64_t)rdmult * y_bits;
-            uv_rd_th = (uint64_t)rdmult * uv_bits;
+            // Parseval-scaled RD energy thresholds (units: rdmult * sqrt(area/64) for Y, sqrt(uv_area/16) for UV).
+            const uint64_t base_y_bits = (ctx->pd_pass == PD_PASS_0) ? 5
+                : (sc_lvl >= 3)                                      ? 10
+                : (sc_lvl == 2)                                      ? 7
+                : (sc_lvl == 1)                                      ? 4
+                                                                     : 0;
+            const uint64_t base_uv_bits = (sc_lvl >= 3) ? 6
+                : (sc_lvl == 2)                         ? 4
+                : (sc_lvl == 1)                         ? 2
+                                                        : 0;
+            const uint64_t boost   = ctx->pd_pass == PD_PASS_0 ? 0 : (uint64_t)ctx->lpd1_tx_sc_boost;
+            const uint64_t y_bits  = base_y_bits ? (base_y_bits + boost) : (boost ? boost + 2 : 0);
+            const uint64_t uv_bits = base_uv_bits ? (base_uv_bits + boost) : (boost ? boost + 1 : 0);
+            y_rd_th  = (uint64_t)rdmult * y_bits * y_scale;
+            uv_rd_th = (uint64_t)rdmult * uv_bits * uv_scale;
         }
         const uint64_t pred_y_rd = svt_aom_sse_to_8bit(pred_sse_y << 4, ctx->hbd_md) << RDDIV_BITS;
-        const bool     skip_y    = (pred_sse_y == 0) || (y_rd_th && pred_y_rd <= y_rd_th);
+        const bool     skip_y    = pd0_zero_tx || (pred_sse_y == 0) || (y_rd_th && pred_y_rd <= y_rd_th);
         if (has_uv_eval) {
-            const uint64_t pred_u_rd = svt_aom_sse_to_8bit(pred_sse_u << 4, ctx->hbd_md) << RDDIV_BITS;
-            const uint64_t pred_v_rd = svt_aom_sse_to_8bit(pred_sse_v << 4, ctx->hbd_md) << RDDIV_BITS;
-            const bool     skip_u    = (pred_sse_u == 0) || (uv_rd_th && pred_u_rd <= uv_rd_th);
-            const bool     skip_v    = (pred_sse_v == 0) || (uv_rd_th && pred_v_rd <= uv_rd_th);
-            skip_uv_tx               = skip_u && skip_v;
+            pred_u_rd          = svt_aom_sse_to_8bit(pred_sse_u << 4, ctx->hbd_md) << RDDIV_BITS;
+            pred_v_rd          = svt_aom_sse_to_8bit(pred_sse_v << 4, ctx->hbd_md) << RDDIV_BITS;
+            const bool skip_u  = (pred_sse_u == 0) || (uv_rd_th && pred_u_rd <= uv_rd_th);
+            const bool skip_v  = (pred_sse_v == 0) || (uv_rd_th && pred_v_rd <= uv_rd_th);
+            skip_uv_tx         = skip_u && skip_v;
         }
 
         if (skip_y && (!has_uv_eval || skip_uv_tx)) {
@@ -1935,11 +1976,13 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
             ctx->txs_ref_best_rd  = best_rd - mode_rd;
         }
 
-        const bool pd0_no_recon = is_inter && ctx->pd_pass == PD_PASS_0 && !ctx->hbd_md && !ctx->mds_do_chroma &&
-            !ctx->intra_ctrls.enable_intra && !ctx->md_allow_intrabc && !ctx->bawp_ctrls.enabled &&
-            !ctx->inter_intra_comp_ctrls.enabled && !xd->lossless[mbmi->segment_id] &&
+        const bool pd0_no_recon = is_inter && !ctx->hbd_md && !ctx->mds_do_chroma &&
+            !xd->lossless[mbmi->segment_id] &&
             (ctx->blk_org_x + ctx->blk_geom->bwidth <= (uint32_t)pcs->ppcs->av2_cm->width) &&
-            (ctx->blk_org_y + ctx->blk_geom->bheight <= (uint32_t)pcs->ppcs->av2_cm->height);
+            (ctx->blk_org_y + ctx->blk_geom->bheight <= (uint32_t)pcs->ppcs->av2_cm->height) &&
+            (ctx->md_stage < MD_STAGE_3 ||
+             (ctx->pd_pass == PD_PASS_0 && !ctx->intra_ctrls.enable_intra && !ctx->md_allow_intrabc &&
+              !ctx->bawp_ctrls.enabled && !ctx->inter_intra_comp_ctrls.enabled));
 
         if (is_inter) {
             if (!pd0_no_recon) {
@@ -1970,6 +2013,25 @@ void av2_full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, ModeDe
             ctx->cand_tx_part_reuse = 0;
             if (skip_txs_search) {
                 ctx->mds_txs_ctrls.inter_enabled = 1;
+            }
+            // LPD1: if luma quantized to all-zero and chroma prediction error is modest, skip chroma TX cleanly.
+            if (ctx->lpd1_zero_y_skip_uv && ctx->mds_do_chroma && has_uv_eval && !skip_uv_tx && !bawp_uv_mod &&
+                !xd->lossless[mbmi->segment_id] && !is_intrabc_block(&cand->mbmi, xd->tree_type)) {
+                const uint64_t uv_zero_th = (uint64_t)rdmult * 5 * uv_scale;
+                if (pred_u_rd <= uv_zero_th && pred_v_rd <= uv_zero_th) {
+                    int       y_blocks[MAX_TXBS_PER_BLOCK];
+                    const int n_y = svt_av2_get_txb_block_indices(xd, mbmi, AVM_PLANE_Y, y_blocks, MAX_TXBS_PER_BLOCK);
+                    bool      y_nz = false;
+                    for (int yi = 0; yi < n_y; ++yi) {
+                        if (x->plane[AVM_PLANE_Y].eobs[y_blocks[yi]] != 0) {
+                            y_nz = true;
+                            break;
+                        }
+                    }
+                    if (!y_nz) {
+                        skip_uv_tx = true;
+                    }
+                }
             }
             if (ctx->mds_do_chroma && !skip_uv_tx) {
                 bool bawp_uv_rd_done = false;
@@ -2272,7 +2334,7 @@ void svt_av2_sdp_chroma_search(PictureControlSet* pcs, ModeDecisionContext* ctx,
     x->svt_rdoq_rate[AVM_PLANE_U]        = 0;
     x->svt_rdoq_rate[AVM_PLANE_V]        = 0;
     const BLOCK_SIZE       bsize         = mbmi->sb_type[PLANE_TYPE_UV];
-    const TRELLIS_OPT_TYPE uv_optimize_b = ctx->mds_do_rdoq ? FULL_TRELLIS_OPT : NO_TRELLIS_OPT;
+    const TRELLIS_OPT_TYPE uv_optimize_b = (ctx->mds_do_rdoq && !ctx->rdoq_ctrls.skip_uv) ? FULL_TRELLIS_OPT : NO_TRELLIS_OPT;
     copy_cand_pred_to_cand_recon(ctx, xd, cand_bf, AVM_PLANE_U, AVM_PLANE_V);
     aim_xd_dst_to(ctx, xd, cand_bf->recon, AVM_PLANE_U, AVM_PLANE_V);
     for (int plane = AVM_PLANE_U; plane < MAX_MB_PLANE; ++plane) {

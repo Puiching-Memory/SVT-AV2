@@ -1986,10 +1986,12 @@ RTCD_EXTERN void(*av2_ext_warp_affine_lbd)(const int32_t *mat, const uint8_t *re
 // AV2 generic deblocking filter, ported from AVM.
 void avm_highbd_lpf_horizontal_generic_c(uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos, const uint16_t *q_thresh, const uint16_t *side_thresh, int bd, int is_lossless_neg, int is_lossless_pos);
 void avm_highbd_lpf_horizontal_generic_sse4_1(uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos, const uint16_t *q_thresh, const uint16_t *side_thresh, int bd, int is_lossless_neg, int is_lossless_pos);
+void avm_highbd_lpf_horizontal_generic_neon(uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos, const uint16_t *q_thresh, const uint16_t *side_thresh, int bd, int is_lossless_neg, int is_lossless_pos);
 RTCD_EXTERN void(*avm_highbd_lpf_horizontal_generic)(uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos, const uint16_t *q_thresh, const uint16_t *side_thresh, int bd, int is_lossless_neg, int is_lossless_pos);
 
 void avm_highbd_lpf_vertical_generic_c(uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos, const uint16_t *q_thresh, const uint16_t *side_thresh, int bd, int is_lossless_neg, int is_lossless_pos);
 void avm_highbd_lpf_vertical_generic_sse4_1(uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos, const uint16_t *q_thresh, const uint16_t *side_thresh, int bd, int is_lossless_neg, int is_lossless_pos);
+void avm_highbd_lpf_vertical_generic_neon(uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos, const uint16_t *q_thresh, const uint16_t *side_thresh, int bd, int is_lossless_neg, int is_lossless_pos);
 RTCD_EXTERN void(*avm_highbd_lpf_vertical_generic)(uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos, const uint16_t *q_thresh, const uint16_t *side_thresh, int bd, int is_lossless_neg, int is_lossless_pos);
 
 uint32_t svt_aom_log2f_32(uint32_t x);
@@ -2968,8 +2970,10 @@ void svt_aom_hadamard_4x4_sse2(const int16_t *src_diff, ptrdiff_t src_stride, in
 #define SVT_MEMCPY (svt_memcpy ? svt_memcpy : svt_memcpy_c)
 #endif
 
-#if defined(ARCH_X86_64) && !defined(RTCD_C)
+#if (defined(ARCH_X86_64) || defined(__aarch64__)) && !defined(RTCD_C)
 #define svt_memcpy(dst, src, size) memcpy((dst), (src), (size))
+#undef SVT_MEMCPY
+#define SVT_MEMCPY memcpy
 #endif
 
 #ifdef __cplusplus

@@ -1266,7 +1266,9 @@ static void mds0_bilinear_plane_lbd(const uint8_t* src, int src_stride, uint8_t*
 static bool try_mds0_fast_bilinear_lbd(ModeDecisionContext* ctx, PictureControlSet* pcs,
                                        ModeDecisionCandidateBuffer* cand_bf, const InterPuParams* pu,
                                        bool* used_subpel) {
-    if (ctx->md_stage != MD_STAGE_0 || pu->plane_from != AVM_PLANE_Y || pu->plane_to != AVM_PLANE_Y ||
+    const bool allow_fast_bil = (ctx->md_stage == MD_STAGE_0) ||
+        (cand_bf->pred_deferred && ctx->pd_pass == PD_PASS_0 && pcs->enc_mode >= ENC_M6);
+    if (!allow_fast_bil || pu->plane_from != AVM_PLANE_Y || pu->plane_to != AVM_PLANE_Y ||
         pu->ibc_pred || pu->is_tip_pred || pu->ifs_runs || pu->bawp_stage || ctx->tmvp_rebuild ||
         pcs->enc_mode < ENC_M5) {
         return false;
@@ -1713,7 +1715,63 @@ SvtErrorType svt_aom_inter_pu_prediction_av2(uint8_t hbd_md, ModeDecisionContext
     if (!ctx->uv_inter_comp_only) {
         cand_bf->pred_without_opfl = xd->svt_opfl_skipped != 0 || ctx->tip_md0_approx;
         cand_bf->pred_fast_mds0    = fast_mds0_subpel;
+        cand_bf->pred_deferred     = false;
+        cand_bf->mds0_y_sse        = UINT64_MAX;
     }
     xd->svt_skip_opfl = 0;
     return SVT_ErrorNone;
+}
+
+bool svt_av2_try_mds0_fused_luma_var_lbd(ModeDecisionContext* ctx, PictureControlSet* pcs,
+                                         ModeDecisionCandidateBuffer* cand_bf, const uint8_t* src_y,
+                                         uint32_t src_stride, uint64_t* out_var) {
+    if (ctx->hbd_md || ctx->md_stage != MD_STAGE_0 || ctx->mds_do_chroma || ctx->mds_do_ifs || ctx->tmvp_rebuild ||
+        pcs->enc_mode < ENC_M5) {
+        return false;
+    }
+    MACROBLOCKD* const        xd   = &ctx->av2x->e_mbd;
+    const MB_MODE_INFO* const mbmi = &cand_bf->cand->mbmi;
+    const int                 is_c = xd->tree_type == CHROMA_PART;
+    if (mbmi->use_intrabc[is_c] || is_tip_ref_frame(mbmi->ref_frame[0]) || mbmi->bawp_flag[0] > 0 ||
+        mbmi->motion_mode != SIMPLE_TRANSLATION || is_interintra_pred(mbmi) || has_second_ref(mbmi)) {
+        return false;
+    }
+    const MV_REFERENCE_FRAME rf = mbmi->ref_frame[0];
+    if (av2_is_scaled(xd->block_ref_scale_factors[0]) ||
+        is_global_mv_block(mbmi, xd->global_motion[rf].wmtype)) {
+        return false;
+    }
+    const BLOCK_SIZE        bsize  = mbmi->sb_type[is_c];
+    const int               bw     = block_size_wide[bsize];
+    const int               bh     = block_size_high[bsize];
+    if (bw > 128 || bh > 128) {
+        return false;
+    }
+    const AomVarianceFnPtr* fn_ptr = &svt_aom_mefn_ptr[bsize];
+    const MV  mv_q4 = clamp_mv_to_umv_border_sb(xd, &mbmi->mv[0].as_mv, bw, bh, 0, 0, 0);
+    const int sx    = mv_q4.col & SUBPEL_MASK;
+    const int sy    = mv_q4.row & SUBPEL_MASK;
+    const bool subpel = (sx != 0 || sy != 0);
+    if (subpel) {
+        if (((sx | sy) & 1) != 0 || fn_ptr->svf == NULL || (bw == 4 && bh == 32) || (bw == 32 && bh == 4) ||
+            (bw == 8 && bh == 64) || (bw == 64 && bh == 8)) {
+            return false;
+        }
+    }
+    const PictureBufferDesc* ref_pic = svt_aom_get_ref_pic8_buffer(pcs, rf);
+    const int                pos_x   = ((xd->mi_col * MI_SIZE) << SUBPEL_BITS) + mv_q4.col;
+    const int                pos_y   = ((xd->mi_row * MI_SIZE) << SUBPEL_BITS) + mv_q4.row;
+    const uint8_t*           ref_ptr = ref_pic->buffer[0] +
+        (ptrdiff_t)(pos_y >> SUBPEL_BITS) * (ptrdiff_t)ref_pic->stride[0] + (ptrdiff_t)(pos_x >> SUBPEL_BITS);
+    unsigned int sse = 0;
+    const uint64_t var = subpel
+        ? fn_ptr->svf(ref_ptr, (int)ref_pic->stride[0], sx >> 1, sy >> 1, src_y, (int)src_stride, &sse)
+        : fn_ptr->vf(ref_ptr, (int)ref_pic->stride[0], src_y, (int)src_stride, &sse);
+    cand_bf->mds0_y_sse        = sse;
+    cand_bf->pred_without_opfl = false;
+    cand_bf->pred_fast_mds0    = subpel;
+    cand_bf->pred_deferred     = true;
+    cand_bf->refinemv_bias     = 0;
+    *out_var                   = var;
+    return true;
 }

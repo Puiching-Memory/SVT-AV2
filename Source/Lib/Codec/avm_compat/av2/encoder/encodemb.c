@@ -955,16 +955,18 @@ static void encode_block(ModeDecisionContext* md_ctx, int plane, int block, int 
 
     TX_TYPE tx_type = av2_get_tx_type(
         xd, pd->plane_type, blk_row, blk_col, tx_size, is_reduced_tx_set_used(cm, pd->plane_type));
+    const int svt_use_trellis = is_trellis_used(args->enable_optimize_b, dry_run) &&
+        !(plane > 0 && md_ctx->rdoq_ctrls.skip_uv);
     //                md_ctx->cfl_win_*, into av2_encode_block_intra_joint_uv.
     const int svt_reuse_uv = plane >= AVM_PLANE_U && x->svt_cctx_reuse_valid &&
-        x->svt_cctx_reuse_trellised == is_trellis_used(args->enable_optimize_b, dry_run) &&
+        x->svt_cctx_reuse_trellised == svt_use_trellis &&
         block == x->svt_cctx_reuse_block && tx_size == x->svt_cctx_reuse_tx_size &&
         is_inter_block(mbmi, xd->tree_type) && is_cctx_allowed(cm, xd) && mbmi->skip_mode != 1 &&
         !xd->lossless[mbmi->segment_id] && !x->seg_skip_block &&
         !av2_use_qmatrix(&cm->quant_params, xd, mbmi->segment_id);
     // Subtract first, so both U and V residues will be available when U
-    // component is being transformed and quantized.
-    const int plane_end = (plane == AVM_PLANE_U) ? AVM_PLANE_V : plane;
+    // component is being transformed and quantized with CCTX enabled.
+    const int plane_end = (plane == AVM_PLANE_U && is_cctx_allowed(cm, xd)) ? AVM_PLANE_V : plane;
     //for (int i = plane; i <= plane_end; i++) {
     for (int i = plane; !svt_reuse_uv && i <= plane_end; i++) {
         PLANE_TYPE plane_type    = get_plane_type(i);
@@ -997,7 +999,7 @@ static void encode_block(ModeDecisionContext* md_ctx, int plane, int block, int 
         const int   fsc_mode = ((cm->seq_params.enable_fsc && mbmi->fsc_mode[xd->tree_type == CHROMA_PART] &&
                                  plane == PLANE_TYPE_Y) ||
                                 use_inter_fsc(cm, plane, tx_type.primary_tx, is_inter));
-    const int use_trellis = is_trellis_used(args->enable_optimize_b, dry_run);
+    const int use_trellis = svt_use_trellis;
     int quant_idx;
     if (use_trellis)
       quant_idx = AV2_XFORM_QUANT_FP;
@@ -1047,6 +1049,10 @@ static void encode_block(ModeDecisionContext* md_ctx, int plane, int block, int 
     } else {
     av2_xform_quant(
         use_tcq_deadzone_boost, cm, x, plane, block, blk_row, blk_col, plane_bsize, &txfm_param, &quant_param);
+    if (!use_tcq && quant_param.use_optimize_b && md_ctx->rdoq_ctrls.eob_th &&
+        p->eobs[block] > md_ctx->rdoq_ctrls.eob_th) {
+      quant_param.use_optimize_b = 0;
+    }
     }
 #if USE_AV2_PH
     bool enable_parity_hiding = cm->features.allow_parity_hiding && !xd->lossless[xd->mi[0]->segment_id] &&
@@ -1608,7 +1614,8 @@ void av2_encode_block_intra(int plane, int block, int blk_row, int blk_col, BLOC
     {
         const ENTROPY_CONTEXT* a = &args->ta[blk_col];
         const ENTROPY_CONTEXT* l = &args->tl[blk_row];
-        const int              use_trellis = is_trellis_used(args->enable_optimize_b, args->dry_run);
+        const int              use_trellis = is_trellis_used(args->enable_optimize_b, args->dry_run) &&
+            !(plane > 0 && md_ctx->rdoq_ctrls.skip_uv);
 
         const int txs_searched = ((struct encode_intra_b_args*)arg)->txs_searched;
         // TX_64X64 only has EXT_TX_SET_DCTONLY (av2_get_ext_tx_set_type): DCT_DCT is the only legal
@@ -1710,6 +1717,10 @@ void av2_encode_block_intra(int plane, int block, int blk_row, int blk_col, BLOC
             cm->quant_params.base_qindex < md_ctx->tcq_ctrls.dead_zoning_q_th;
         av2_xform_quant(
             use_tcq_deadzone_boost, cm, x, plane, block, blk_row, blk_col, plane_bsize, &txfm_param, &quant_param);
+        if (!use_tcq && quant_param.use_optimize_b && md_ctx->rdoq_ctrls.eob_th &&
+            *eob > md_ctx->rdoq_ctrls.eob_th) {
+            quant_param.use_optimize_b = 0;
+        }
 
 #if USE_AV2_PH
         const bool enable_parity_hiding = cm->features.allow_parity_hiding && !xd->lossless[xd->mi[0]->segment_id] &&
@@ -2082,9 +2093,11 @@ void av2_encode_block_intra_joint_uv(int block, int blk_row, int blk_col,
   //               below would score them against p->coeff, which on this path still holds the last
   // What the marker excludes is multi-unit chroma, where recon_intra() un-rotates dqcoeff in place.
   // with U at 1, because skip_cctx_eval_based_on_eob (tx_search.h) discards such a rotation before it
+  const int use_trellis =
+      is_trellis_used(args->enable_optimize_b, args->dry_run) && !md_ctx->rdoq_ctrls.skip_uv;
   const int svt_reuse_uv = md_ctx->cfl_win_valid && block == md_ctx->cfl_win_block &&
       tx_size == md_ctx->cfl_win_tx_size &&
-      md_ctx->cfl_win_trellised == is_trellis_used(args->enable_optimize_b, args->dry_run) &&
+      md_ctx->cfl_win_trellised == use_trellis &&
       !xd->lossless[xd->mi[0]->segment_id] && !x->seg_skip_block;
   // forecloses that twice: skip_cctx_eval_based_on_eob (tx_search.h:226-232) breaks out of such a
   assert(!svt_reuse_uv || !((*eob_c1 == 0 || *eob_c1 == 1) && cctx_type != CCTX_NONE));
@@ -2098,8 +2111,6 @@ void av2_encode_block_intra_joint_uv(int block, int blk_row, int blk_col,
 
   TxfmParam txfm_param;
   QUANT_PARAM quant_param;
-  const int use_trellis =
-      is_trellis_used(args->enable_optimize_b, args->dry_run);
   int quant_idx;
   if (use_trellis)
     quant_idx = AV2_XFORM_QUANT_FP;

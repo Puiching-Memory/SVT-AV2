@@ -4616,6 +4616,10 @@ static int upsampled_pref_error_lbd(MACROBLOCKD *xd, const AV2_COMMON *cm, const
                                         subpel_search_type,
                                         is_scaled_ref);
         }
+    } else if (!subpel_x_q3 && !subpel_y_q3) {
+        return vfp->vf(ref, ref_stride, src, src_stride, sse);
+    } else if (subpel_search_type == USE_2_TAPS && vfp->svf != NULL) {
+        return vfp->svf(ref, ref_stride, subpel_x_q3, subpel_y_q3, src, src_stride, sse);
     } else {
         avm_upsampled_pred(xd,
                            cm,

@@ -1933,7 +1933,14 @@ SvtErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                             ? 0
                             : pcs->ppcs->av2_cm->seq_params.enable_extended_sdp;
 
-                        if (ppcs->multi_pass_pd_level == MULTI_PASS_PD_ON) {
+                        md_ctx->pd0_none_zero    = false;
+                        md_ctx->pd0_all_no_coeff = false;
+                        md_ctx->pd0_min_bsize    = MAX_SB_SIZE;
+                        md_ctx->pd0_root_cost    = INT64_MAX;
+                        md_ctx->skip_pd0_sb      = (ppcs->multi_pass_pd_level == MULTI_PASS_PD_ON) &&
+                            svt_aom_eval_sb_pd0_skip(scs, pcs, md_ctx);
+
+                        if (ppcs->multi_pass_pd_level == MULTI_PASS_PD_ON && !md_ctx->skip_pd0_sb) {
                             // PD_PASS_0 produces only decision info, so PD_PASS_1 must restart
                             // from the SB entry state.
                             md_ctx->pd_pass = PD_PASS_0;
@@ -1956,6 +1963,11 @@ SvtErrorType svt_aom_mode_decision_kernel_iter(void* context) {
 
                             // Record PD_PASS_0 decision info for PD_PASS_1.
                             svt_aom_record_pd0_info(pcs, ppcs->av2_cm, md_ctx, md_ctx->pc_tree);
+                            md_ctx->pd0_none_zero = !md_ctx->pd0_zero_tx &&
+                                md_ctx->pc_tree->partition == PARTITION_NONE && md_ctx->pc_tree->blk_data &&
+                                !md_ctx->pc_tree->blk_data->block_has_coeff;
+                            md_ctx->pd0_root_cost = md_ctx->pc_tree->rdc.valid ? md_ctx->pc_tree->rdc.rd_cost
+                                                                               : INT64_MAX;
 
                             // Reset the tree and restore the SB entry neighbour state.
                             svt_aom_reset_pc_tree(md_ctx);

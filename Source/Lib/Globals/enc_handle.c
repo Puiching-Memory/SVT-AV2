@@ -3927,10 +3927,9 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     // resize_mode may be updated,
     // so should call get_tpl_level() after validate_scaling_params()
     validate_scaling_params(scs);
-    scs->tpl = (!allintra && !rtc_tune && scs->static_config.enc_mode >= ENC_M12)
-        ? 0
-        : get_tpl(
-              scs->static_config.pred_structure, scs->static_config.resize_mode, scs->static_config.aq_mode, allintra);
+    // Keep TPL enabled across all non-RTC/non-allintra presets (M12 TPL gives -5.4% BD-rate for +4% CPU).
+    scs->tpl = get_tpl(
+        scs->static_config.pred_structure, scs->static_config.resize_mode, scs->static_config.aq_mode, allintra);
     uint16_t subsampling_x = scs->subsampling_x;
     uint16_t subsampling_y = scs->subsampling_y;
     // Update picture width, and picture height
@@ -4223,16 +4222,16 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
                                            : svt_aom_get_implicit_ref_level_default(enc_mode);
     }
     set_implicit_ref_ctrls(&scs->implicit_ref_ctrls, implicit_ref_level);
-    const uint8_t tip_level = rk_ra_fast ? (enc_mode <= ENC_M5 ? svt_aom_get_tip_level(ENC_M7) : 0)
+    const uint8_t tip_level = rk_ra_fast ? (enc_mode <= ENC_M5 ? svt_aom_get_tip_level(ENC_M5) : 0)
                                          : svt_aom_get_tip_level(enc_mode);
     set_tip_ctrls(&scs->tip_ctrls, tip_level);
     const uint8_t opfl_level = rk_ra_fast
-        ? (enc_mode <= ENC_M5 ? svt_aom_get_opfl_level(ENC_M6, scs->static_config.fast_decode, scs->input_resolution)
+        ? (enc_mode <= ENC_M5 ? svt_aom_get_opfl_level(ENC_M5, scs->static_config.fast_decode, scs->input_resolution)
                               : 0)
         : svt_aom_get_opfl_level(enc_mode, scs->static_config.fast_decode, scs->input_resolution);
     set_opfl_ctrls(&scs->opfl_ctrls, opfl_level);
     const uint8_t refinemv_level = rk_ra_fast
-        ? (enc_mode <= ENC_M5 ? 2 : 0)
+        ? (enc_mode <= ENC_M5 ? 1 : 0)
         : svt_aom_get_refinemv_level(enc_mode, scs->static_config.fast_decode, scs->input_resolution);
     set_refinemv_ctrls(&scs->refinemv_ctrls, refinemv_level);
     set_mvd_sign_derive_ctrls(&scs->mvd_sign_derive_ctrls,

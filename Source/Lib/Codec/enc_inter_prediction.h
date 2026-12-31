@@ -33,6 +33,9 @@ MD_COMP_TYPE svt_aom_determine_best_compound_type(PictureControlSet* pcs, struct
 
 SvtErrorType svt_aom_inter_pu_prediction_av2(uint8_t hbd_md, struct ModeDecisionContext* ctx, PictureControlSet* pcs,
                                              ModeDecisionCandidateBuffer* cand_bf);
+bool         svt_av2_try_mds0_fused_luma_var_lbd(struct ModeDecisionContext* ctx, PictureControlSet* pcs,
+                                                 ModeDecisionCandidateBuffer* cand_bf, const uint8_t* src_y,
+                                                 uint32_t src_stride, uint64_t* out_var);
 
 PictureBufferDesc* svt_aom_get_ref_pic_buffer(PictureControlSet* pcs, MV_REFERENCE_FRAME rf);
 // 16-bit (uint16_t per sample) copy of the reference, which the AVM prediction and sub-pel

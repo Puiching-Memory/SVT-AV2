@@ -224,10 +224,12 @@ uint8_t svt_aom_get_tpl_group_level(uint8_t tpl, int8_t enc_mode, uint8_t sc_cla
         tpl_group_level = 1;
     } else if (enc_mode <= ENC_M4) {
         tpl_group_level = sc_class1 ? 2 : 1;
-    } else if (enc_mode <= ENC_M7) {
+    } else if (enc_mode <= ENC_M5) {
         tpl_group_level = 3;
-    } else {
+    } else if (enc_mode <= ENC_M7) {
         tpl_group_level = 4;
+    } else {
+        tpl_group_level = 5;
     }
     return tpl_group_level;
 }
@@ -267,6 +269,13 @@ uint8_t svt_aom_set_tpl_group(PictureParentControlSet* pcs, uint8_t tpl_group_le
             ? pcs->slice_type ? 2 : (pcs->scs->input_resolution <= INPUT_SIZE_480p_RANGE ? 2 : 1)
             : pcs->slice_type ? 3
                               : (pcs->scs->input_resolution <= INPUT_SIZE_480p_RANGE ? 2 : 0);
+        tpl_ctrls->synth_blk_size    = AOMMIN(source_width, source_height) >= 720 ? 32 : 16;
+        break;
+    case 5: // Ultra-fast TPL for M8-M12: top reference layers only (layers 0-1)
+        tpl_ctrls->enable            = 1;
+        tpl_ctrls->reduced_tpl_group = (pcs == NULL) ? -1
+            : pcs->hierarchical_levels >= 4          ? 1
+                                                     : 0;
         tpl_ctrls->synth_blk_size    = AOMMIN(source_width, source_height) >= 720 ? 32 : 16;
         break;
     default:
@@ -350,8 +359,10 @@ static uint8_t get_tpl_params_level(int8_t enc_mode, uint8_t is_base, uint8_t te
         tpl_params_level = 3;
     } else if (enc_mode <= ENC_M4) {
         tpl_params_level = is_base ? 3 : temporal_layer_index >= 4 ? 5 : 6;
-    } else {
+    } else if (enc_mode <= ENC_M7) {
         tpl_params_level = 5;
+    } else {
+        tpl_params_level = 7;
     }
     return tpl_params_level;
 }
@@ -455,6 +466,17 @@ static void set_tpl_params(PictureParentControlSet* pcs, uint8_t tpl_level) {
         tpl_ctrls->use_sad_in_src_search      = 1;
         tpl_ctrls->dispenser_search_level     = 0;
         tpl_ctrls->subpel_depth               = HALF_PEL;
+        tpl_ctrls->subpel_search_type         = USE_2_TAPS;
+        tpl_ctrls->max_mv_starts              = 1;
+        break;
+    case 7: // Fast 32x32 single-start full-pel TPL for M8-M12
+        tpl_ctrls->compute_rate               = 0;
+        tpl_ctrls->disable_intra_pred_nref    = 1;
+        tpl_ctrls->intra_mode_end             = DC_PRED;
+        tpl_ctrls->intra_use_recon_neighbours = 0;
+        tpl_ctrls->use_sad_in_src_search      = 1;
+        tpl_ctrls->dispenser_search_level     = 1;
+        tpl_ctrls->subpel_depth               = FULL_PEL;
         tpl_ctrls->subpel_search_type         = USE_2_TAPS;
         tpl_ctrls->max_mv_starts              = 1;
         break;

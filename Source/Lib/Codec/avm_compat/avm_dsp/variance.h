@@ -100,6 +100,8 @@ typedef void (*avm_sad_multi_d_fn_lbd_t)(const uint8_t *a, int a_stride, const u
                                          unsigned int *sad_array);
 typedef unsigned int (*avm_variance_fn_lbd_t)(const uint8_t *a, int a_stride, const uint8_t *b, int b_stride,
                                               unsigned int *sse);
+typedef unsigned int (*avm_subpixvariance_fn_lbd_t)(const uint8_t *a, int a_stride, int xoffset, int yoffset,
+                                                    const uint8_t *b, int b_stride, unsigned int *sse);
 typedef unsigned int (*avm_masked_sad_fn_lbd_t)(const uint8_t *src, int src_stride, const uint8_t *ref, int ref_stride,
                                                 const uint8_t *second_pred, const uint8_t *msk, int msk_stride,
                                                 int invert_mask);
@@ -111,6 +113,7 @@ typedef unsigned int (*avm_masked_subpixvariance_fn_lbd_t)(const uint8_t *src, i
 typedef struct avm_variance_vtable_lbd {
     avm_sad_fn_lbd_t                   sdf;
     avm_variance_fn_lbd_t              vf;
+    avm_subpixvariance_fn_lbd_t        svf;
     avm_sad_multi_d_fn_lbd_t           sdx4df;
     avm_masked_sad_fn_lbd_t            msdf;
     avm_masked_subpixvariance_fn_lbd_t msvf;

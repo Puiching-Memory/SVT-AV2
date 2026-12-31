@@ -1818,9 +1818,9 @@ void svt_aom_setup_common_rtcd_internal(SvtCpuFlags flags) {
 #endif
     SET_ONLY_C(av2_ext_warp_affine_lbd, av2_ext_warp_affine_lbd_c);
 
-    // AV2 generic deblocking filter, ported from AVM. No NEON kernel exists in AVM.
-    SET_ONLY_C(avm_highbd_lpf_horizontal_generic, avm_highbd_lpf_horizontal_generic_c);
-    SET_ONLY_C(avm_highbd_lpf_vertical_generic, avm_highbd_lpf_vertical_generic_c);
+    // AV2 generic deblocking filter, ARM64 NEON implementation.
+    SET_NEON(avm_highbd_lpf_horizontal_generic, avm_highbd_lpf_horizontal_generic_c, avm_highbd_lpf_horizontal_generic_neon);
+    SET_NEON(avm_highbd_lpf_vertical_generic, avm_highbd_lpf_vertical_generic_c, avm_highbd_lpf_vertical_generic_neon);
 
 
     SET_ONLY_C(svt_log2f, svt_aom_log2f_32);

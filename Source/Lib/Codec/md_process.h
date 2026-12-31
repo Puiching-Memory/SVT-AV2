@@ -292,7 +292,9 @@ typedef struct MdSubPelSearchCtrls {
 } MdSubPelSearchCtrls;
 
 typedef struct RdoqCtrls {
-    uint8_t enabled;
+    uint8_t  enabled;
+    uint8_t  skip_uv; // Skip chroma RDOQ/trellis (always AV2-legal; TCQ never applies to chroma)
+    uint16_t eob_th;  // Skip non-TCQ RDOQ when eob > eob_th (only applied when !use_tcq)
 } RdoqCtrls;
 
 typedef struct NicScalingCtrls {
@@ -1100,6 +1102,18 @@ typedef struct ModeDecisionContext {
     RdoqCtrls            rdoq_ctrls;
     TcqCtrls             tcq_ctrls;
     uint16_t             sb_size;
+    // Per-SB adaptive fast-coding (LPD0/LPD1) controls and PD0 feedback
+    uint8_t              sb_lpd1_lvl;
+    uint8_t              pd0_zero_tx;
+    uint16_t             parent_cost_bias;
+    uint8_t              skip_pd0_sb;
+    uint8_t              lpd1_zero_y_skip_uv;
+    uint8_t              lpd1_tx_sc_boost;
+    uint16_t             lpd1_split_exit_bits;
+    bool                 pd0_none_zero;
+    bool                 pd0_all_no_coeff;
+    uint16_t             pd0_min_bsize;
+    int64_t              pd0_root_cost;
 
     // Data to store eob/bob/txb_ctx for avm encode paths. avm uses block offsets, rather than txb_itr to index the fields.
     // Hence we add dedicated (larger) structs to use just for the avm encode paths (data copied to smaller svt structures after).

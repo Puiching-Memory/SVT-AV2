@@ -715,24 +715,24 @@ void av2_fill_sequence_header_defaults(SequenceHeader* p, SequenceControlSet* sc
                                                  : svt_aom_get_cctx_level_default(scs->static_config.enc_mode, 1);
     p->enable_cctx               = !p->monochrome && seq_cctx_level;
 
-    // TCQ: enable 8-state trellis coded quantization (SVT-AV2 always uses TCQ_8ST;
-    // lossless is not implemented and per-frame adaptive TCQ is not ported).
+    // TCQ: enable 8-state trellis coded quantization.
+    // On non-RTC, non-allintra M8-M12 (multi-frame), use per-frame TCQ_8ST_FR with Parity Hiding off
+    // so anchor/reference frames retain full AV2 TCQ while fast non-ref frames can drop TCQ/RDOQ cleanly.
     p->enable_tcq = TCQ_8ST;
-    // Non-RTC inter keeps TCQ_8ST + RDOQ through M10 (disabling TCQ alone turns on
-    // Parity Hiding or degrades BD-rate faster than it saves time), then turns off
-    // TCQ, RDOQ and Parity Hiding cleanly together at M11+.
-    const bool ra_fast_no_tcq = !scs->allintra && !scs->static_config.rtc && scs->static_config.enc_mode >= ENC_M11;
-    if (ra_fast_no_tcq || ((scs->allintra || scs->static_config.rtc) && scs->static_config.enc_mode >= ENC_M8)) {
+    const bool ra_per_frame_tcq = !scs->allintra && !scs->static_config.rtc && !p->single_picture_header_flag &&
+        scs->static_config.enc_mode >= ENC_M8;
+    if (ra_per_frame_tcq) {
+        p->enable_tcq = TCQ_8ST_FR;
+    } else if ((scs->allintra || scs->static_config.rtc) && scs->static_config.enc_mode >= ENC_M8) {
         p->enable_tcq = TCQ_DISABLE;
     }
-    // single_picture_header_flag would also force TCQ_8ST in AVM — not needed here.
 
     // Parity hiding and TCQ_8ST are mutually exclusive in AVM:
-    //   if (enable_tcq == TCQ_DISABLE || enable_tcq >= TCQ_8ST_FR) -> PH on
+    //   if (enable_tcq == TCQ_DISABLE || enable_tcq >= TCQ_8ST_FR) -> PH may be signaled
     //   else (== TCQ_8ST, fixed per-frame)                         -> PH off
-    // On M11+ inter presets RDOQ is also off, so PH is left off as well.
+    // Leave PH off on per-frame TCQ fast presets (M8+) so non-TCQ frames avoid PH overhead.
 #if USE_AV2_PH
-    if ((p->enable_tcq == TCQ_DISABLE || p->enable_tcq >= TCQ_8ST_FR) && !ra_fast_no_tcq) {
+    if ((p->enable_tcq == TCQ_DISABLE || p->enable_tcq >= TCQ_8ST_FR) && !ra_per_frame_tcq) {
         p->enable_parity_hiding = 1;
     } else {
         p->enable_parity_hiding = 0;

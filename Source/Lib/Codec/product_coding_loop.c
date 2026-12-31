@@ -596,8 +596,11 @@ static uint64_t mds0_luma_dist(ModeDecisionContext* ctx, ModeDecisionCandidateBu
     if (!ctx->hbd_md) {
         uint8_t* pred_y = pred->y_buffer;
         uint8_t* src_y  = input_pic->y_buffer + input_origin_index;
-        return fn_ptr->vf(pred_y, pred->y_stride, src_y, input_pic->y_stride, &sse);
+        const uint64_t var = fn_ptr->vf(pred_y, pred->y_stride, src_y, input_pic->y_stride, &sse);
+        cand_bf->mds0_y_sse = sse;
+        return var;
     }
+    cand_bf->mds0_y_sse = UINT64_MAX;
     uint16_t* pred_y = ((uint16_t*)pred->y_buffer);
     uint16_t* src_y  = ((uint16_t*)input_pic->y_buffer) + input_origin_index;
     // vf_hbd_10  scales the bit depth internally.
@@ -614,21 +617,24 @@ static bool fast_loop_core(ModeDecisionCandidateBuffer* cand_bf, PictureControlS
     // AV2 lambda is already bit-depth adjusted, so use the active MD lambda directly.
     uint32_t               full_lambda = ctx->hbd_md ? ctx->rdmult[SVT_10_BIT_MD] : ctx->rdmult[SVT_8_BIT_MD];
     ModeDecisionCandidate* cand        = cand_bf->cand;
-    // Prediction
+    // Prediction + Distortion
     ctx->uv_intra_comp_only = false;
     cand_bf->refinemv_bias  = 0;
-    product_prediction_fun_table[is_inter_mode(cand->mbmi.mode) ||
-                                 is_intrabc_block(&cand->mbmi, ctx->av2x->e_mbd.tree_type)](
-        ctx->hbd_md, ctx, pcs, cand_bf);
-
-    //if (ctx->mds0_use_hadamard_blk) {
-    //    uint32_t satd           = hadamard_path(cand_bf, ctx, input_pic, loc);
-    //    cand_bf->luma_fast_dist = satd;
-    //    //CHKN_10B_TODO: Verify that the SATD calculation is correctly normalized for 8/10-bit input.
-    //    luma_fast_dist = cand_bf->luma_fast_dist << 4;
-    //} else
-    {
-        // Distortion
+    const bool is_inter_cand = is_inter_mode(cand->mbmi.mode);
+    uint64_t   fused_var     = 0;
+    if (is_inter_cand && !ctx->hbd_md &&
+        svt_av2_try_mds0_fused_luma_var_lbd(ctx,
+                                            pcs,
+                                            cand_bf,
+                                            input_pic->y_buffer + loc->input_origin_index,
+                                            input_pic->y_stride,
+                                            &fused_var)) {
+        cand_bf->luma_fast_dist = fused_var;
+        luma_fast_dist          = fused_var << 4;
+    } else {
+        product_prediction_fun_table[is_inter_cand ||
+                                     is_intrabc_block(&cand->mbmi, ctx->av2x->e_mbd.tree_type)](
+            ctx->hbd_md, ctx, pcs, cand_bf);
         cand_bf->luma_fast_dist = mds0_luma_dist(ctx, cand_bf, input_pic, loc);
         // Shift variance by 4 because we use full lambda in the cost (since variance is proportional to sse)
         // and full lambda is set with the expectation the variance is a squared metric shifted by 4 (the same
@@ -944,6 +950,7 @@ static void md_stage_0(PictureControlSet* pcs, ModeDecisionContext* ctx,
             cand_bf->valid_tx_part      = false;
             cand_bf->prev_luma_no_coeff = false;
             cand_bf->pred_without_opfl  = false;
+            cand_bf->pred_deferred      = false;
             // Note the cand->mbmi hasn't been copied to ctx->av2x->e_mbd yet
             set_default_interp_filters(
                 &cand->mbmi, pcs->ppcs->av2_cm, &ctx->av2x->e_mbd, pcs->ppcs->av2_cm->features.interp_filter);
@@ -1454,7 +1461,9 @@ static void read_refine_me_mvs(PictureControlSet* pcs, ModeDecisionContext* ctx)
             clip_mv_on_pic_boundary(
                 ctx->blk_org_x, ctx->blk_org_y, blk_geom->bwidth, blk_geom->bheight, ref_pic, &me_mv.x, &me_mv.y);
 
-            if (ctx->shut_fast_rate) {
+            const bool need_ref_mv = do_me_refinement || do_subpel || ctx->updated_enable_pme ||
+                ctx->ref_pruning_ctrls.enabled;
+            if (!need_ref_mv || ctx->shut_fast_rate) {
                 ctx->ref_mv.as_int = 0;
             } else {
                 MACROBLOCKD* xd2 = &ctx->av2x->e_mbd;
@@ -1685,6 +1694,9 @@ static void build_single_ref_mvp_array(PictureControlSet* pcs, ModeDecisionConte
         MV_REFERENCE_FRAME av2_rf[2]     = {ref, NONE_FRAME};
         int                max_drl_index = get_drl_refmv_count(
             pcs->ppcs->av2_cm->features.max_drl_bits, ctx->av2x, av2_rf, NEARMV, 0, 0, 0, 0);
+        if (ctx->near_drl_cap) {
+            max_drl_index = MIN(max_drl_index, ctx->near_drl_cap);
+        }
 
         for (int drli = 0; drli < max_drl_index; drli++) {
             Mv nearmv;
@@ -2851,6 +2863,9 @@ static void save_recon_to_blk_na(PictureControlSet* pcs, ModeDecisionContext* ct
     const int uv_w = plane_bsize_uv == BLOCK_INVALID ? 0 : block_size_wide[plane_bsize_uv];
     const int uv_h = plane_bsize_uv == BLOCK_INVALID ? 0 : block_size_high[plane_bsize_uv];
     //copy neigh recon data in blk_ptr
+    if (cand_bf->pred_deferred) {
+        product_prediction_fun_table[1](ctx->hbd_md, ctx, pcs, cand_bf);
+    }
     const bool use_cand_directly = !ctx->bypass_encdec || ctx->pd_pass == PD_PASS_0;
     PictureBufferDesc* recon_ptr = (use_cand_directly &&
                                     cand_bf->cand->mbmi.skip_txfm[ctx->av2x->e_mbd.tree_type == CHROMA_PART])
@@ -3057,7 +3072,9 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
         }
     }
     // Chroma intra mode search: the chroma RD of each chroma mode is computed once per block
-    memset(ctx->uv_rd_valid, 0, sizeof(ctx->uv_rd_valid));
+    if (ctx->uv_mode_search_ctrls.enabled) {
+        memset(ctx->uv_rd_valid, 0, sizeof(ctx->uv_rd_valid));
+    }
     // the ME / PME distortions are only read by the MDS0 pruning method (and the IntraBC gate)
     const bool skip_me = intra_region_blk &&
         (ctx->mds0_ctrls.pruning_method_th == 0 || ctx->mds0_ctrls.pruning_method_th == (uint8_t)~0);
@@ -3147,38 +3164,40 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
                        buffer_start_idx,
                        buffer_count_for_curr_class);
             //Sort:  md_stage_1_count[cand_class_it]
-            uint32_t* cand_buff_indices = ctx->cand_buff_indices[cand_class_it];
-            if (ctx->md_stage_1_count[cand_class_it] == 1) {
-                cand_buff_indices[0] = *(cand_bf_ptr_array[buffer_start_idx]->fast_cost) <
-                        *(cand_bf_ptr_array[buffer_start_idx + 1]->fast_cost)
-                    ? buffer_start_idx
-                    : buffer_start_idx + 1;
-            } else {
-                sort_fast_cost_based_candidates(
-                    ctx,
-                    buffer_start_idx,
-                    ctx->md_stage_1_count[cand_class_it] +
-                        1, // # cands to sort. buffer_count_for_curr_class may be wrong when multiple iterations used at MDS0
-                    ctx->cand_buff_indices[cand_class_it]);
-            }
+            if (ctx->md_stage_1_count[cand_class_it] > 0) {
+                uint32_t* cand_buff_indices = ctx->cand_buff_indices[cand_class_it];
+                if (ctx->md_stage_1_count[cand_class_it] == 1) {
+                    cand_buff_indices[0] = *(cand_bf_ptr_array[buffer_start_idx]->fast_cost) <
+                            *(cand_bf_ptr_array[buffer_start_idx + 1]->fast_cost)
+                        ? buffer_start_idx
+                        : buffer_start_idx + 1;
+                } else {
+                    sort_fast_cost_based_candidates(
+                        ctx,
+                        buffer_start_idx,
+                        ctx->md_stage_1_count[cand_class_it] +
+                            1, // # cands to sort. buffer_count_for_curr_class may be wrong when multiple iterations used at MDS0
+                        ctx->cand_buff_indices[cand_class_it]);
+                }
 
-            if (cand_class_it == CAND_CLASS_0) {
-                ctx->mds0_reg_intra_cutoff = *(
-                    ctx->cand_bf_ptr_array[cand_buff_indices[ctx->md_stage_1_count[CAND_CLASS_0] - 1]]->fast_cost);
-                if (ctx->mrls_ctrls.mode_survived) {
-                    memset(ctx->mrl0_mode_survived, 0, sizeof(ctx->mrl0_mode_survived));
-                    for (uint32_t i = 0; i < ctx->md_stage_1_count[CAND_CLASS_0]; i++) {
-                        const ModeDecisionCandidate* reg = ctx->cand_bf_ptr_array[cand_buff_indices[i]]->cand;
-                        if (!reg->mbmi.use_intra_dip && av2_is_directional_mode(reg->mbmi.mode)) {
-                            ctx->mrl0_mode_survived[reg->mbmi.mode] = true;
+                if (cand_class_it == CAND_CLASS_0) {
+                    ctx->mds0_reg_intra_cutoff = *(
+                        ctx->cand_bf_ptr_array[cand_buff_indices[ctx->md_stage_1_count[CAND_CLASS_0] - 1]]->fast_cost);
+                    if (ctx->mrls_ctrls.mode_survived) {
+                        memset(ctx->mrl0_mode_survived, 0, sizeof(ctx->mrl0_mode_survived));
+                        for (uint32_t i = 0; i < ctx->md_stage_1_count[CAND_CLASS_0]; i++) {
+                            const ModeDecisionCandidate* reg = ctx->cand_bf_ptr_array[cand_buff_indices[i]]->cand;
+                            if (!reg->mbmi.use_intra_dip && av2_is_directional_mode(reg->mbmi.mode)) {
+                                ctx->mrl0_mode_survived[reg->mbmi.mode] = true;
+                            }
                         }
                     }
                 }
-            }
-            if (*(ctx->cand_bf_ptr_array[cand_buff_indices[0]]->fast_cost) < best_md_stage_cost) {
-                best_md_stage_cost      = *(ctx->cand_bf_ptr_array[cand_buff_indices[0]]->fast_cost);
-                ctx->mds0_best_idx      = cand_buff_indices[0];
-                ctx->mds0_best_class_it = cand_class_it;
+                if (*(ctx->cand_bf_ptr_array[cand_buff_indices[0]]->fast_cost) < best_md_stage_cost) {
+                    best_md_stage_cost      = *(ctx->cand_bf_ptr_array[cand_buff_indices[0]]->fast_cost);
+                    ctx->mds0_best_idx      = cand_buff_indices[0];
+                    ctx->mds0_best_class_it = cand_class_it;
+                }
             }
 
             buffer_start_idx += buffer_count_for_curr_class; //for next iteration.
@@ -3953,8 +3972,18 @@ static void svt_aom_record_pd0_info_recursive(const AV2_COMMON* const cm, ModeDe
         pd0_info.refine_up   = get_refine_up_level(pc_tree, ctrls);
         pd0_info.refine_down = get_refine_down_level(pc_tree, ctrls);
 
-        // Keep the size of an inter block coded without coefficients
-        if (ctrls->trust_skip_min_size && pc_tree->blk_data && !pc_tree->blk_data->block_has_coeff &&
+        // Track PD0 feedback (smallest chosen block size and whether any leaf coded coefficients)
+        const uint16_t leaf_min_dim = (uint16_t)MIN(block_size_wide[pc_tree->bsize], block_size_high[pc_tree->bsize]);
+        if (leaf_min_dim < ctx->pd0_min_bsize) {
+            ctx->pd0_min_bsize = leaf_min_dim;
+        }
+        if (pc_tree->blk_data && pc_tree->blk_data->block_has_coeff) {
+            ctx->pd0_all_no_coeff = false;
+        }
+
+        // Keep the size of an inter block coded without coefficients (only valid when PD0 ran real TX)
+        if (!ctx->pd0_zero_tx && ctrls->trust_skip_min_size && pc_tree->blk_data &&
+            !pc_tree->blk_data->block_has_coeff &&
             is_inter_block(&pc_tree->blk_data->mbmi, pc_tree->tree_type) &&
             block_size_wide[pc_tree->bsize] >= ctrls->trust_skip_min_size &&
             block_size_high[pc_tree->bsize] >= ctrls->trust_skip_min_size) {
@@ -4015,6 +4044,8 @@ void svt_aom_record_pd0_info(PictureControlSet* pcs, const AV2_COMMON* const cm,
         ? svt_aom_get_ref_sb_min_sq_size(pcs, ctx->sb_index)
         : 0;
     memset(ctx->pd0_info, BLOCK_INVALID, sizeof(ctx->pd0_info));
+    ctx->pd0_min_bsize    = MAX_SB_SIZE;
+    ctx->pd0_all_no_coeff = !ctx->pd0_zero_tx;
     svt_aom_record_pd0_info_recursive(cm, ctx, pc_tree, ref_sb_min_sq_size);
 }
 
@@ -4521,7 +4552,8 @@ static bool is_valid_av2_split_partition(PictureControlSet* pcs, ModeDecisionCon
         return false;
     }
 
-    if (pc_tree->tested_blk && pc_tree->tree_type != CHROMA_PART) {
+    if (pc_tree->tested_blk && pc_tree->tree_type != CHROMA_PART &&
+        !(ctx->pd_pass == PD_PASS_0 && ctx->pd0_zero_tx)) {
         if ((partition != PARTITION_SPLIT || ctx->part_ctrls.skip_breakout_split) &&
             skip_breakout(pcs, ctx, pc_tree, partition_rates[PARTITION_NONE])) {
             return false;
@@ -4531,6 +4563,17 @@ static bool is_valid_av2_split_partition(PictureControlSet* pcs, ModeDecisionCon
                 (uint64_t)((ctx->part_ctrls.dist_exit_th * num_pels_log2_lookup[bsize]) << 4) &&
             pc_tree->blk_data->total_rate < (uint64_t)(ctx->part_ctrls.rate_exit_th * num_pels_log2_lookup[bsize])) {
             return false;
+        }
+
+        // QP-scaled bit-equivalent split early-exit for LPD1 (scaled by 16x16 block count)
+        if (ctx->lpd1_split_exit_bits && ctx->pd_pass == PD_PASS_1 && !frame_is_intra_only(cm) &&
+            is_inter_block(&pc_tree->blk_data->mbmi, pc_tree->tree_type)) {
+            const uint32_t rdmult  = ctx->rdmult[ctx->hbd_md ? SVT_10_BIT_MD : SVT_8_BIT_MD];
+            const uint64_t bscale  = (bsize >= BLOCK_64X64) ? 10 : (bsize >= BLOCK_32X32) ? 3 : 1;
+            const uint64_t cost_th = (uint64_t)rdmult * ctx->lpd1_split_exit_bits * bscale;
+            if (pc_tree->blk_data->cost <= cost_th) {
+                return false;
+            }
         }
 
         // TODO: applying part_rate_vs_none_rate_th to TIP blocks gives large BD-rate loss
@@ -4870,7 +4913,7 @@ bool svt_av2_pick_partition(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
     // Multi-Pass PD: use PD_PASS_0's decision to constrain PD_PASS_1 search. The SDP chroma tree is searched in a
     // single pass, so the PD_PASS_0 decision (of the luma tree) does not apply to it.
     const bool use_pd0_info = ctx->pd_pass == PD_PASS_1 && pcs->ppcs->multi_pass_pd_level == MULTI_PASS_PD_ON &&
-        !chroma_tree;
+        !ctx->skip_pd0_sb && !chroma_tree;
     bool pd0_partition_allowed[ALL_PARTITION_TYPES];
     int  pd0_allowed_part_count = 0;
     if (use_pd0_info) {
@@ -5078,6 +5121,12 @@ bool svt_av2_pick_partition(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
                 valid_partition = false;
                 break;
             }
+            // Exact alpha-beta pruning in PD_PASS_1: once partial cost meets/exceeds parent rd_budget, no later
+            // sub-block (non-negative cost) can recover this split partition.
+            if (ctx->pd_pass == PD_PASS_1 && rd_budget != INT64_MAX && partition_cost >= rd_budget) {
+                valid_partition = false;
+                break;
+            }
             // searched only once a sub-block gets past the split cost checks above
             part_searched[partition] = true;
             last_dirty_partition     = partition;
@@ -5153,6 +5202,10 @@ bool svt_av2_pick_partition(PictureControlSet* pcs, ModeDecisionContext* ctx, PC
                 }
 
                 partition_cost += pc_tree->blk_data->cost;
+                if (ctx->pd_pass == PD_PASS_0 && ctx->pd0_zero_tx && ctx->parent_cost_bias != 1000 &&
+                    partition_cost > 0 && partition_cost < (INT64_MAX / 2048)) {
+                    partition_cost = (partition_cost * ctx->parent_cost_bias) / 1000;
+                }
             } else {
                 // Allocate the child pc_tree node on the fly, the first time it's tested.
                 if (!pc_tree->split[partition][i]) {

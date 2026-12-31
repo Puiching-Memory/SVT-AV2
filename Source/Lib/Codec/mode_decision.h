@@ -75,6 +75,7 @@ typedef struct ModeDecisionCandidateBuffer {
     uint64_t    fast_chroma_rate;
     uint64_t    total_rate;
     uint64_t    luma_fast_dist;
+    uint64_t    mds0_y_sse;
     uint64_t    full_dist;
     // Entropy context of the top/left 4x4 edges produced by this candidate's encode; propagated to
     // BlkStruct and then into the MD dc_sign_level_coeff neighbor arrays.
@@ -93,6 +94,8 @@ typedef struct ModeDecisionCandidateBuffer {
     bool pred_without_opfl;
     // The luma prediction was built with 2-tap bilinear in MD_STAGE_0; MD_STAGE_1/3 re-predicts exact 8-tap.
     bool pred_fast_mds0;
+    // The luma prediction was fused directly into MDS0 variance without populating cand_bf->pred.
+    bool pred_deferred;
     // Decoder work bias of the last luma prediction (RefinemvCtrls::srch_bias/exit_bias), in per mille of the
     // candidate cost; kept for the stages that reuse the prediction
     uint16_t refinemv_bias;

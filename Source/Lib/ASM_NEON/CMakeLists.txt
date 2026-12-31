@@ -55,6 +55,7 @@ target_sources(
   PUBLIC inv_txfm_lbd_neon.c
   PUBLIC inv_txfm_lbd_neon.S
   PUBLIC itx.S
+  PUBLIC loopfilter_neon.c
   PUBLIC mem_neon.c
   PUBLIC optflow_refine_neon.c
   PUBLIC pack_unpack_intrin_neon.c

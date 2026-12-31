@@ -104,6 +104,7 @@ void    svt_aom_sig_deriv_multi_processes_allintra(SequenceControlSet* scs, Pict
 void    svt_aom_sig_deriv_me_tf(PictureParentControlSet* pcs, MeContext* me_ctx);
 
 void svt_aom_sig_deriv_enc_dec_common(SequenceControlSet* scs, PictureControlSet* pcs, ModeDecisionContext* ctx);
+bool svt_aom_eval_sb_pd0_skip(const SequenceControlSet* scs, PictureControlSet* pcs, ModeDecisionContext* ctx);
 
 void svt_aom_sig_deriv_me(SequenceControlSet* scs, PictureParentControlSet* pcs, MeContext* me_ctx);
 void svt_aom_sig_deriv_enc_dec_default(PictureControlSet* pcs, ModeDecisionContext* ctx);
