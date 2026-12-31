@@ -1722,6 +1722,74 @@ SvtErrorType svt_aom_inter_pu_prediction_av2(uint8_t hbd_md, ModeDecisionContext
     return SVT_ErrorNone;
 }
 
+// The original MDS0 predictor rounds only after the vertical pass for these
+// phases. Generic svf rounds after each pass. Keep the Q4 horizontal sums
+// unrounded and reduce the final pixels directly into variance and SSE.
+static uint32_t mds0_var_2d_lbd(const uint8_t* ref, int rs, const uint8_t* src, int ss,
+                                int bw, int bh, int sx, int sy, unsigned int* sse) {
+    int      sum = 0;
+    uint32_t sq  = 0;
+    int      x   = 0;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    // H <= 4080. V + rounding bias <= 65280 + 128, fitting uint16_t.
+    const uint8x8_t wx0 = vdup_n_u8((uint8_t)(16 - sx));
+    const uint8x8_t wx1 = vdup_n_u8((uint8_t)sx);
+    const uint8x8_t one = vdup_n_u8(1);
+    uint32x2_t      ps  = vdup_n_u32(0);
+    uint32x2_t      os  = vdup_n_u32(0);
+    uint32x2_t      es  = vdup_n_u32(0);
+    for (; x + 8 <= bw; x += 8) {
+        const uint8_t* r = ref + x;
+        uint16x8_t prev = vmlal_u8(vmull_u8(vld1_u8(r), wx0), vld1_u8(r + 1), wx1);
+        for (int y = 0; y < bh; ++y) {
+            r += rs;
+            const uint16x8_t curr = vmlal_u8(vmull_u8(vld1_u8(r), wx0), vld1_u8(r + 1), wx1);
+            const uint16x8_t v    = vmlaq_n_u16(vmulq_n_u16(prev, (uint16_t)(16 - sy)), curr, (uint16_t)sy);
+            const uint8x8_t  p    = vrshrn_n_u16(v, 8);
+            const uint8x8_t  s    = vld1_u8(src + y * ss + x);
+            const uint8x8_t  d    = vabd_u8(p, s);
+            ps = vdot_u32(ps, p, one);
+            os = vdot_u32(os, s, one);
+            es = vdot_u32(es, d, d);
+            prev = curr;
+        }
+    }
+    sum = (int)vaddv_u32(ps) - (int)vaddv_u32(os);
+    sq  = vaddv_u32(es);
+#endif
+    for (; x < bw; ++x) {
+        const uint8_t* r = ref + x;
+        int prev = r[0] * (16 - sx) + r[1] * sx;
+        for (int y = 0; y < bh; ++y) {
+            r += rs;
+            const int curr = r[0] * (16 - sx) + r[1] * sx;
+            const int pred = (prev * (16 - sy) + curr * sy + 128) >> 8;
+            const int d    = pred - src[y * ss + x];
+            sum += d;
+            sq += (uint32_t)(d * d);
+            prev = curr;
+        }
+    }
+    *sse = sq;
+    return sq - (uint32_t)(((int64_t)sum * sum) / (bw * bh));
+}
+
+static uint32_t mds0_luma_var_lbd(const AomVarianceFnPtr* fn, const uint8_t* ref, int rs,
+                                  const uint8_t* src, int ss, int bw, int bh, int sx, int sy, unsigned int* sse) {
+    if (!sx && !sy) {
+        return fn->vf(ref, rs, src, ss, sse);
+    }
+    bool use_svf = !sx || !sy;
+#if defined(__aarch64__)
+    // Match mds0_bilinear_plane_lbd's two rounded half-pel averages on AArch64.
+    use_svf |= sx == 8 && sy == 8;
+#endif
+    if (use_svf) {
+        return fn->svf(ref, rs, sx >> 1, sy >> 1, src, ss, sse);
+    }
+    return mds0_var_2d_lbd(ref, rs, src, ss, bw, bh, sx, sy, sse);
+}
+
 bool svt_av2_try_mds0_fused_luma_var_lbd(ModeDecisionContext* ctx, PictureControlSet* pcs,
                                          ModeDecisionCandidateBuffer* cand_bf, const uint8_t* src_y,
                                          uint32_t src_stride, uint64_t* out_var) {
@@ -1764,9 +1832,8 @@ bool svt_av2_try_mds0_fused_luma_var_lbd(ModeDecisionContext* ctx, PictureContro
     const uint8_t*           ref_ptr = ref_pic->buffer[0] +
         (ptrdiff_t)(pos_y >> SUBPEL_BITS) * (ptrdiff_t)ref_pic->stride[0] + (ptrdiff_t)(pos_x >> SUBPEL_BITS);
     unsigned int sse = 0;
-    const uint64_t var = subpel
-        ? fn_ptr->svf(ref_ptr, (int)ref_pic->stride[0], sx >> 1, sy >> 1, src_y, (int)src_stride, &sse)
-        : fn_ptr->vf(ref_ptr, (int)ref_pic->stride[0], src_y, (int)src_stride, &sse);
+    const uint64_t var = mds0_luma_var_lbd(fn_ptr, ref_ptr, (int)ref_pic->stride[0], src_y, (int)src_stride,
+                                           bw, bh, sx, sy, &sse);
     cand_bf->mds0_y_sse        = sse;
     cand_bf->pred_without_opfl = false;
     cand_bf->pred_fast_mds0    = subpel;
