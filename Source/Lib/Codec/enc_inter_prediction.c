@@ -1871,6 +1871,10 @@ static uint32_t mds0_var_2d_lbd(const uint8_t* ref, int rs, const uint8_t* src, 
     return sq - (uint32_t)(((int64_t)sum * sum) / (bw * bh));
 }
 
+// With Clang PGO, inlining avoids a separate call and register saves on the vf/svf paths.
+#if defined(__clang__) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+AOM_FORCE_INLINE
+#endif
 static uint32_t mds0_luma_var_lbd(const AomVarianceFnPtr* fn, const uint8_t* ref, int rs,
                                   const uint8_t* src, int ss, int bw, int bh, int sx, int sy, unsigned int* sse) {
     if (!sx && !sy) {
