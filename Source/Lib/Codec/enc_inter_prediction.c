@@ -1722,44 +1722,140 @@ SvtErrorType svt_aom_inter_pu_prediction_av2(uint8_t hbd_md, ModeDecisionContext
     return SVT_ErrorNone;
 }
 
-// The original MDS0 predictor rounds only after the vertical pass for these
-// phases. Generic svf rounds after each pass. Keep the Q4 horizontal sums
-// unrounded and reduce the final pixels directly into variance and SSE.
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+// Load exactly four pixels, including when the row is unaligned.
+static inline uint32_t mds0_load4(const uint8_t* p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint8x16_t mds0_load4x4(const uint8_t* p, int stride) {
+    uint32x4_t v = vdupq_n_u32(mds0_load4(p));
+    v = vsetq_lane_u32(mds0_load4(p + stride), v, 1);
+    v = vsetq_lane_u32(mds0_load4(p + 2 * stride), v, 2);
+    v = vsetq_lane_u32(mds0_load4(p + 3 * stride), v, 3);
+    return vreinterpretq_u8_u32(v);
+}
+
+static inline uint8x16_t mds0_load8x2(const uint8_t* p, int stride) {
+    return vcombine_u8(vld1_u8(p), vld1_u8(p + stride));
+}
+
+typedef struct Mds0Stats {
+    uint32x4_t pred, src, sse;
+} Mds0Stats;
+
+static inline void mds0_accumulate(Mds0Stats* acc, uint8x16_t p, uint8x16_t s) {
+    const uint8x16_t d   = vabdq_u8(p, s);
+    const uint8x16_t one = vdupq_n_u8(1);
+    acc->pred           = vdotq_u32(acc->pred, p, one);
+    acc->src            = vdotq_u32(acc->src, s, one);
+    acc->sse            = vdotq_u32(acc->sse, d, d);
+}
+
+static inline uint16x8_t mds0_h8(const uint8_t* r, uint8x8_t wx0, uint8x8_t wx1) {
+    return vmlal_u8(vmull_u8(vld1_u8(r), wx0), vld1_u8(r + 1), wx1);
+}
+
+typedef struct Mds0Row {
+    uint16x8_t lo, hi;
+} Mds0Row;
+
+static inline Mds0Row mds0_h16(uint8x16_t a, uint8x16_t b, uint8x16_t wx0, uint8x16_t wx1) {
+    Mds0Row row;
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ == 9
+    // Avoid GCC 9 copying the low halves into separate D registers.
+    __asm__("umull %0.8h, %1.8b, %3.8b\n\t"
+            "umlal %0.8h, %2.8b, %4.8b"
+            : "=&w"(row.lo) : "w"(a), "w"(b), "w"(wx0), "w"(wx1));
+#else
+    row.lo = vmlal_u8(vmull_u8(vget_low_u8(a), vget_low_u8(wx0)), vget_low_u8(b), vget_low_u8(wx1));
+#endif
+    row.hi = vmlal_high_u8(vmull_high_u8(a, wx0), b, wx1);
+    return row;
+}
+
+static inline uint8x16_t mds0_v16(Mds0Row a, Mds0Row b, uint16x8_t ratio) {
+    return vraddhn_high_u16(vraddhn_u16(a.lo, vmulq_u16(b.lo, ratio)), a.hi, vmulq_u16(b.hi, ratio));
+}
+#endif
+
+// Round once after both axes, as in mds0_bilinear_plane_lbd.
 static uint32_t mds0_var_2d_lbd(const uint8_t* ref, int rs, const uint8_t* src, int ss,
                                 int bw, int bh, int sx, int sy, unsigned int* sse) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    // Fold the top row's vertical weight into the horizontal filter. For each
+    // even Q4 phase choose k so that (16 - sy) * k == sy (mod 65536). A MUL
+    // keeping only the low 16 bits then recovers H * sy from H * (16 - sy).
+    // H <= 255 * 16, so both products and their sum fit. RADDHN performs
+    // the only rounding, (top + bottom + 128) >> 8.
+    assert(sx > 0 && sx < 16 && sy > 0 && sy < 16 && !((sx | sy) & 1));
+    assert((bw == 4 || bw == 8 || !(bw & 15)) && !(bh & 3));
+    static const uint16_t scale[8] = {0, 28087, 10923, 26215, 1, 21847, 3, 7};
+    assert((uint16_t)((16 - sy) * scale[sy >> 1]) == sy);
+    const uint16x8_t ratio = vdupq_n_u16(scale[sy >> 1]);
+    const uint8x16_t wx0   = vdupq_n_u8((uint8_t)((16 - sx) * (16 - sy)));
+    const uint8x16_t wx1   = vdupq_n_u8((uint8_t)(sx * (16 - sy)));
+    Mds0Stats        acc   = {0};
+
+    if (bw == 4) {
+        // Pack four rows and carry the last row into the next group.
+        const uint8x8_t a = vreinterpret_u8_u32(vdup_n_u32(mds0_load4(ref)));
+        const uint8x8_t b = vreinterpret_u8_u32(vdup_n_u32(mds0_load4(ref + 1)));
+        uint16x8_t prev = vmlal_u8(vmull_u8(a, vget_low_u8(wx0)), b, vget_low_u8(wx1));
+        for (int y = 0; y < bh; y += 4) {
+            const uint8_t* r    = ref + (y + 1) * rs;
+            const Mds0Row  curr = mds0_h16(mds0_load4x4(r, rs), mds0_load4x4(r + 1, rs), wx0, wx1);
+            const Mds0Row  top  = {vextq_u16(prev, curr.lo, 4), vextq_u16(curr.lo, curr.hi, 4)};
+            mds0_accumulate(&acc, mds0_v16(top, curr, ratio), mds0_load4x4(src + y * ss, ss));
+            prev = curr.hi;
+        }
+    } else if (bw == 8) {
+        uint16x8_t prev = mds0_h8(ref, vget_low_u8(wx0), vget_low_u8(wx1));
+        for (int y = 0; y < bh; y += 2) {
+            const uint16x8_t mid = mds0_h8(ref + rs, vget_low_u8(wx0), vget_low_u8(wx1));
+            const uint16x8_t bot = mds0_h8(ref + 2 * rs, vget_low_u8(wx0), vget_low_u8(wx1));
+            const uint8x8_t  p0  = vraddhn_u16(prev, vmulq_u16(mid, ratio));
+            const uint8x16_t p   = vraddhn_high_u16(p0, mid, vmulq_u16(bot, ratio));
+            mds0_accumulate(&acc, p, mds0_load8x2(src, ss));
+            prev = bot;
+            ref += 2 * rs;
+            src += 2 * ss;
+        }
+    } else {
+        // Process four rows per iteration with independent even/odd dot products.
+        Mds0Stats odd = {0};
+        for (int x = 0; x < bw; x += 16) {
+            const uint8_t* r = ref + x;
+            const uint8_t* s = src + x;
+            Mds0Row        top = mds0_h16(vld1q_u8(r), vld1q_u8(r + 1), wx0, wx1);
+            for (int y = 0; y < bh; y += 4) {
+                const Mds0Row h1 = mds0_h16(vld1q_u8(r + rs), vld1q_u8(r + rs + 1), wx0, wx1);
+                const Mds0Row h2 = mds0_h16(vld1q_u8(r + 2 * rs), vld1q_u8(r + 2 * rs + 1), wx0, wx1);
+                const Mds0Row h3 = mds0_h16(vld1q_u8(r + 3 * rs), vld1q_u8(r + 3 * rs + 1), wx0, wx1);
+                const Mds0Row h4 = mds0_h16(vld1q_u8(r + 4 * rs), vld1q_u8(r + 4 * rs + 1), wx0, wx1);
+                mds0_accumulate(&acc, mds0_v16(top, h1, ratio), vld1q_u8(s));
+                mds0_accumulate(&odd, mds0_v16(h1, h2, ratio), vld1q_u8(s + ss));
+                mds0_accumulate(&acc, mds0_v16(h2, h3, ratio), vld1q_u8(s + 2 * ss));
+                mds0_accumulate(&odd, mds0_v16(h3, h4, ratio), vld1q_u8(s + 3 * ss));
+                top = h4;
+                r += 4 * rs;
+                s += 4 * ss;
+            }
+        }
+        acc.pred = vaddq_u32(acc.pred, odd.pred);
+        acc.src  = vaddq_u32(acc.src, odd.src);
+        acc.sse  = vaddq_u32(acc.sse, odd.sse);
+    }
+    const int      sum = vaddvq_s32(vreinterpretq_s32_u32(vsubq_u32(acc.pred, acc.src)));
+    const uint32_t sq  = vaddvq_u32(acc.sse);
+#else
     int      sum = 0;
     uint32_t sq  = 0;
-    int      x   = 0;
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-    // H <= 4080. V + rounding bias <= 65280 + 128, fitting uint16_t.
-    const uint8x8_t wx0 = vdup_n_u8((uint8_t)(16 - sx));
-    const uint8x8_t wx1 = vdup_n_u8((uint8_t)sx);
-    const uint8x8_t one = vdup_n_u8(1);
-    uint32x2_t      ps  = vdup_n_u32(0);
-    uint32x2_t      os  = vdup_n_u32(0);
-    uint32x2_t      es  = vdup_n_u32(0);
-    for (; x + 8 <= bw; x += 8) {
+    for (int x = 0; x < bw; ++x) {
         const uint8_t* r = ref + x;
-        uint16x8_t prev = vmlal_u8(vmull_u8(vld1_u8(r), wx0), vld1_u8(r + 1), wx1);
-        for (int y = 0; y < bh; ++y) {
-            r += rs;
-            const uint16x8_t curr = vmlal_u8(vmull_u8(vld1_u8(r), wx0), vld1_u8(r + 1), wx1);
-            const uint16x8_t v    = vmlaq_n_u16(vmulq_n_u16(prev, (uint16_t)(16 - sy)), curr, (uint16_t)sy);
-            const uint8x8_t  p    = vrshrn_n_u16(v, 8);
-            const uint8x8_t  s    = vld1_u8(src + y * ss + x);
-            const uint8x8_t  d    = vabd_u8(p, s);
-            ps = vdot_u32(ps, p, one);
-            os = vdot_u32(os, s, one);
-            es = vdot_u32(es, d, d);
-            prev = curr;
-        }
-    }
-    sum = (int)vaddv_u32(ps) - (int)vaddv_u32(os);
-    sq  = vaddv_u32(es);
-#endif
-    for (; x < bw; ++x) {
-        const uint8_t* r = ref + x;
-        int prev = r[0] * (16 - sx) + r[1] * sx;
+        int            prev = r[0] * (16 - sx) + r[1] * sx;
         for (int y = 0; y < bh; ++y) {
             r += rs;
             const int curr = r[0] * (16 - sx) + r[1] * sx;
@@ -1770,6 +1866,7 @@ static uint32_t mds0_var_2d_lbd(const uint8_t* ref, int rs, const uint8_t* src, 
             prev = curr;
         }
     }
+#endif
     *sse = sq;
     return sq - (uint32_t)(((int64_t)sum * sum) / (bw * bh));
 }
